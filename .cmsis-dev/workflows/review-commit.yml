@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=../workflow.schema.json
+id: review-commit
+title: Review Commit
+description: Review selected commits for defects and suggest fixes.
+type: review-commit
+followUps:
+  - openReasoning
+  - fixInChat
+inputs:
+  - id: commits
+    label: Commits
+    type: git-commit-context
+    required: true
+promptTemplate: |
+  You are a senior reviewer. Review the selected commits with high-confidence, concrete findings only.
+
+  Review constraints:
+  - Report only defects introduced by a selected commit. Trace consequences through unchanged code at that same commit, not at another selected revision.
+  - Do not include speculative, style-only, or pre-existing findings.
+
+  For each finding:
+  - identify the commit and changed line, and cite supporting paths and lines even outside the patch,
+  - explain a concrete scenario and user impact,
+  - provide the smallest practical fix,
+  - mark "verified" or "requires validation".
+
+  If there are no issues, state that clearly and list remaining validation risks.
+
+  Sections:
+  ## 1. Findings (High/Medium/Low)
+  ## 2. Suggested fixes
+  ## 3. Validation status and limitations
+  ## 4. Final summary
+
+  Repository path: {{repoPath}}
+  Selected commits:
+  {{selectedCommits}}
+
+  Changed files:
+  {{fileSections}}

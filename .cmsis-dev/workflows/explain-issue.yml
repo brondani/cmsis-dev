@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../workflow.schema.json
 id: explain-issue
 title: Explain Issue
-description: Fetch a GitHub issue and generate a concise explanation.
+description: Explain a GitHub issue in the context of this repository.
 type: explain-issue
 followUps:
   - openReasoning
@@ -32,6 +32,10 @@ promptTemplate: |
   If useful, add a short call flow or control flow diagram in plain text to show where the issue likely happens.
 
   If information is missing, state what would help instead of making assumptions.
+  Use the bounded repository evidence when available to identify relevant implementation paths,
+  callers, tests, documentation and acceptance criteria. Distinguish observed facts from hypotheses.
+  When Start Work provides multiple issues, explain their shared goal and important differences.
+  Do not repeat issue descriptions or claim tests or external document retrieval that did not happen.
   Prefer concrete technical reasoning over generic project-management language.
 
   Repository: {{owner}}/{{repo}}

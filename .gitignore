@@ -4,3 +4,6 @@ out/
 .vscode/settings.json
 .cmsis-dev/chat-diagnostics/
 .cmsis-dev/runs/
+
+# Optional Codex bridge configuration contains a bearer token.
+/.codex/config.toml

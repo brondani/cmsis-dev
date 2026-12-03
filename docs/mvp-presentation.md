@@ -2,9 +2,9 @@
 
 ## Executive Summary
 
-CMSIS-Dev is an MVP for sharing, distributing, and running reusable AI workflows across development environments.
+CMSIS-Dev is a VS Code extension for sharing and running reusable AI workflows. Its 11 built-in Actions use the current tool-enabled chat. Results in Runs can feed the next step without copying the chat transcript.
 
-The product starts from a practical problem: teams are already using AI to review pull requests, explain issues, write commit messages, investigate CI failures, and plan follow-up work, but those workflows often live as private prompts, chat history, or one-off scripts. CMSIS-Dev turns those workflows into versioned assets that can be reused from VS Code, exposed to AI agents through MCP, and rendered from the CLI for automation and CI.
+The product starts from a practical problem: teams are already using AI to review pull requests, explain issues, review commits, start implementation work, investigate CI failures, and plan follow-up work, but those workflows often live as private prompts, chat history, or one-off scripts. CMSIS-Dev turns those workflows into versioned assets that can be reused from VS Code views and commands, or discovered and executed through a native tool in standard tool-enabled Chat.
 
 The MVP is intentionally focused on our own GitHub-based development flow: repositories are hosted on GitHub, day-to-day development happens in VS Code, and workflow outputs should be easy to inspect, reuse, and improve. The architecture is broader than the initial workflow set: workflows are data, execution surfaces are adapters, and context providers are isolated from prompt rendering.
 
@@ -14,13 +14,17 @@ The main scope of CMSIS-Dev is reusable AI workflows.
 
 In the MVP, those workflows support common development tasks:
 
-- Review local changes before opening a pull request.
-- Review an existing GitHub pull request.
-- Draft a pull request title and body.
-- Generate a commit message from local changes.
-- Explain a GitHub issue.
-- Explain a failing GitHub Actions workflow run.
-- Continue from a previous CMSIS-Dev run output.
+- Start implementation work from issue context and references.
+- Continue from a previous CMSIS-Dev run output into an actionable plan.
+- Review staged/local changes before committing or opening a pull request.
+- Commit AI-grouped or reviewed local changes with explicit user confirmation.
+- Draft a pull request title and body from committed branch changes.
+- Rebase the active branch onto the live remote default branch while preserving and restoring local work.
+- Review an existing GitHub pull request or selected commits.
+- Explain a GitHub issue or a failing GitHub Actions workflow run.
+- Transcribe workspace audio or video recordings into speaker-labeled transcripts with executive summaries.
+- Create a demo storyboard from a Git revision, then verify and render a narrated WebM.
+- Create a custom Action with the wizard or override a workflow in the workspace.
 
 The important product idea is not only the current list of workflows. The important idea is that a team can treat AI workflows as shared engineering assets, with the same expectations we have for scripts, test fixtures, documentation, and CI configuration.
 
@@ -29,38 +33,43 @@ The important product idea is not only the current list of workflows. The import
 CMSIS-Dev is designed around five MVP goals:
 
 1. Share workflows through source control.
-2. Run the same workflow from VS Code, Chat, MCP, CLI, and future CI integrations.
+2. Run the same workflow from VS Code UI commands and standard tool-enabled Chat through a shared Actions service.
 3. Keep workflows easy to override locally for temporary experiments.
 4. Preserve a clear path for promoting improvements back to the mainstream repository.
-5. Capture run metadata so workflow quality, cost, and performance can be measured.
+5. Record timing and scope so developers can compare runs. Inspect token usage separately when a provider reports it.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#f8fafc", "primaryTextColor": "#111827", "primaryBorderColor": "#475569", "secondaryColor": "#e0f2fe", "secondaryTextColor": "#111827", "secondaryBorderColor": "#0369a1", "tertiaryColor": "#ecfdf5", "tertiaryTextColor": "#111827", "tertiaryBorderColor": "#047857", "mainBkg": "#f8fafc", "secondBkg": "#e0f2fe", "tertiaryBkg": "#ecfdf5", "nodeTextColor": "#111827", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "lineColor": "#475569", "textColor": "#111827", "edgeLabelBackground": "#ffffff", "actorBkg": "#f8fafc", "actorTextColor": "#111827", "actorBorder": "#475569", "signalTextColor": "#111827", "labelTextColor": "#111827", "loopTextColor": "#111827", "noteBkgColor": "#fef3c7", "noteTextColor": "#111827", "noteBorderColor": "#b45309"}}}%%
 mindmap
   root((CMSIS-Dev MVP))
     Reusable AI workflows
-      Review PR
+      Start work
       Review local changes
+      Commit changes
       Create PR
-      Commit message
-      Explain issue
-      Explain CI failure
+      Auto rebase
+      Review PR and commits
+      Explain issue and CI failure
+      Transcribe audio and video
+      Create Demo
     Shared source of truth
       Bundled workflows
       Workspace overrides
-      Mainstream workflow repo
+      Repository-managed YAML
     Developer experience
       VS Code views
-      Chat participant
-      Slash commands
+      Native Actions tool
+      Direct UI commands
       Saved runs
-    Automation
-      CLI
-      MCP server
-      CI-ready rendering
+    Shared execution
+      Actions service
+      Context validation
+      Explicit follow-ups
+        Plan next steps
+        Execute
     Observability
       Time
-      Tokens
+      Proxy token usage
       Output metadata
       Reasoning files
 ```
@@ -69,12 +78,12 @@ mindmap
 
 CMSIS-Dev separates workflow intent from execution mechanics.
 
-- Workflows are declarative YAML files.
+- Prompt workflows use YAML. Guarded Actions such as Commit Changes and Create Demo also have native handlers.
 - Context providers collect external data from GitHub, local git repositories, previous runs, or user input.
 - The renderer turns workflow templates plus resolved context into prompts.
-- Execution surfaces decide how the workflow is launched: VS Code action, Chat participant, MCP tool, or CLI command.
-- Model providers decide which language model is used.
-- Run persistence records output, reasoning, metadata, timing, and token usage.
+- Thin entry adapters launch the same Actions service from VS Code commands or the native Chat tool.
+- The Chat picker selects the model used for Action generation.
+- Runs retain the result and Action-specific metadata. Prompt workflows also save a run log. Timing and usage depend on the Action and provider.
 
 This separation keeps the MVP extensible. A new workflow usually means adding or editing YAML. A new context source usually means adding one provider. A new execution surface can reuse the same registry, context resolution, and prompt rendering layers.
 
@@ -92,15 +101,16 @@ flowchart LR
 
   WorkflowFile --> Prompt
   Prompt --> Output
-  Prompt --> Reasoning
+  Prompt -.-> Reasoning
   Output --> Meta
-  Reasoning --> Meta
+  Reasoning -.-> Meta
   Meta --> FollowUp
 
   FollowUp --> PRComment[Post PR comment]
   FollowUp --> DraftPR[Submit draft PR]
   FollowUp --> Commit[Commit changes]
   FollowUp --> Continue[Plan next steps]
+  FollowUp --> Render[Render demo video]
 ```
 
 The artifacts are intentionally plain files where possible. That makes runs inspectable, shareable, and useful for future evaluation without requiring a database in the MVP.
@@ -110,17 +120,17 @@ The artifacts are intentionally plain files where possible. That makes runs insp
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#f8fafc", "primaryTextColor": "#111827", "primaryBorderColor": "#475569", "secondaryColor": "#e0f2fe", "secondaryTextColor": "#111827", "secondaryBorderColor": "#0369a1", "tertiaryColor": "#ecfdf5", "tertiaryTextColor": "#111827", "tertiaryBorderColor": "#047857", "mainBkg": "#f8fafc", "secondBkg": "#e0f2fe", "tertiaryBkg": "#ecfdf5", "nodeTextColor": "#111827", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "lineColor": "#475569", "textColor": "#111827", "edgeLabelBackground": "#ffffff", "actorBkg": "#f8fafc", "actorTextColor": "#111827", "actorBorder": "#475569", "signalTextColor": "#111827", "labelTextColor": "#111827", "loopTextColor": "#111827", "noteBkgColor": "#fef3c7", "noteTextColor": "#111827", "noteBorderColor": "#b45309"}}}%%
 flowchart TB
-  Catalog([Workflow catalog\nbundled, workspace, shared]):::catalog
+  Catalog([Workflow catalog\nbundled + workspace overrides]):::catalog
   Context([Context sources\nGitHub, local git, prior runs, input]):::context
   Core((Shared\nworkflow core)):::core
-  Surfaces([Execution surfaces\nVS Code, Chat, MCP, CLI]):::surfaces
-  Models([Model layer\nVS Code LM, OpenAI-compatible]):::models
-  Outputs([Saved runs\noutput, reasoning, metadata]):::outputs
+  Surfaces([Shared Actions service\ndirect UI commands + native Chat tool]):::surfaces
+  Models([Calling chat\nselected harness and model]):::models
+  Outputs([Saved runs\noutput and metadata]):::outputs
 
   Catalog -->|load| Core
   Context -->|resolve| Core
   Core ==>|render prompt| Surfaces
-  Surfaces -->|generate| Models
+  Surfaces <-->|prompt and continuation| Models
   Surfaces -->|persist| Outputs
 
   classDef catalog fill:#dbeafe,stroke:#2563eb,color:#111827,stroke-width:2px
@@ -141,7 +151,7 @@ flowchart TB
 CMSIS-Dev supports a practical workflow lifecycle:
 
 1. A golden workflow is distributed with the extension or shared through the mainstream repository.
-2. A developer can create a local workspace override under `.cmsis-dev/workflows/`.
+2. A developer can create a workspace override under `.cmsis-dev/workflows/` for an overridable workflow.
 3. The override replaces the workflow with the same `id` for that workspace only.
 4. The developer can test and improve the workflow during normal development.
 5. Useful improvements can be committed back to the mainstream repository.
@@ -150,7 +160,7 @@ CMSIS-Dev supports a practical workflow lifecycle:
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"darkMode": false, "background": "#ffffff", "primaryColor": "#f8fafc", "primaryTextColor": "#111827", "primaryBorderColor": "#475569", "secondaryColor": "#e0f2fe", "secondaryTextColor": "#111827", "secondaryBorderColor": "#0369a1", "tertiaryColor": "#ecfdf5", "tertiaryTextColor": "#111827", "tertiaryBorderColor": "#047857", "mainBkg": "#f8fafc", "secondBkg": "#e0f2fe", "tertiaryBkg": "#ecfdf5", "nodeTextColor": "#111827", "clusterBkg": "#f8fafc", "clusterBorder": "#94a3b8", "lineColor": "#475569", "textColor": "#111827", "edgeLabelBackground": "#ffffff", "actorBkg": "#f8fafc", "actorTextColor": "#111827", "actorBorder": "#475569", "signalTextColor": "#111827", "labelTextColor": "#111827", "loopTextColor": "#111827", "noteBkgColor": "#fef3c7", "noteTextColor": "#111827", "noteBorderColor": "#b45309"}}}%%
 flowchart LR
-  Golden[Golden workflow\nmainstream repo] --> Extension[Distributed extension\nor shared workflow source]
+  Golden[Golden workflow\nmainstream repo] --> Extension[Distributed extension\nor repo-managed workflow files]
   Extension --> Developer[Developer workspace]
   Developer --> Override[Local override\n.cmsis-dev/workflows]
   Override --> Test[Test in VS Code\nChat, Actions, Runs]
@@ -189,7 +199,7 @@ The shared core owns the logic that must remain consistent across all execution 
 - Render prompts from workflow templates.
 - Normalize metadata and follow-up state.
 
-This is the architectural center of the MVP. It prevents the VS Code extension, MCP server, and CLI from becoming separate implementations of the same workflow behavior.
+This is the architectural center of the MVP. The shared Actions service adds model/audio execution and persistence so UI commands and native Chat invocation do not become separate implementations of workflow behavior.
 
 ### VS Code Extension
 
@@ -197,69 +207,43 @@ The VS Code extension is the main developer experience.
 
 It provides:
 
-- An Actions view for launching workflows quickly.
+- An Actions view grouped into Development, Investigation, Operations, Collaboration and Utilities. The **+** wizard adds workflows under Custom Actions.
 - A Workflows view for inspecting effective workflow files.
 - A Runs view for browsing saved outputs.
-- Commands for review, commit message generation, PR creation, token management, and workflow refresh.
+- Commands for review, commit/PR workflows, issue-to-work handoff, token management, and workflow refresh.
 - Integration with VS Code SecretStorage for tokens.
-- Integration with the VS Code Chat UI and selected language model.
-- Follow-up actions such as opening reasoning, posting a PR comment, opening an issue, submitting a PR, or committing changes.
+- Native Actions discovery/execution in the existing VS Code Chat conversation.
+- Actions use the selected model and earlier results in the calling conversation. Codex can use native tools when available. The local MCP bridge is optional for clients that need it.
+- A CMSIS-Dev language-model provider and Chat Diagnostics for proxy requests.
+- Follow-ups to plan next steps from findings, execute a saved plan in Chat, open reasoning, post a review, submit a draft PR, or commit reviewed changes.
 
 The extension is deliberately an adapter over the workflow core. It owns UI, interaction, and persistence, but workflow behavior comes from the shared workflow definitions and core modules.
 
-### Chat Participant and Slash Commands
+### Native Actions Tool and Direct Commands
 
-CMSIS-Dev contributes a Chat participant, `@cmsisdev`.
+**CMSIS-Dev Actions** (`#cmsisDevActions`, public tool name `cmsisDevActions`) makes the effective workflow catalog available in standard Chat with tool invocation enabled, including Agent mode.
 
-The participant gives developers a natural Chat entry point:
+Example requests for a demo:
 
-- `@cmsisdev /run` opens a workflow picker.
-- `@cmsisdev /review-changes` reviews local changes.
-- `@cmsisdev /review-pr` reviews a GitHub PR.
-- `@cmsisdev /create-pr` drafts pull request text.
-- `@cmsisdev /commit-message` generates a commit message.
-- `@cmsisdev /explain-issue` explains a GitHub issue.
-- `@cmsisdev /explain-ci-failure` investigates a CI failure.
+- `#cmsisDevActions List available CMSIS-Dev Actions.`
+- `#cmsisDevActions Run review-changes for this repository.`
+- `#cmsisDevActions Run plan-next-steps using this saved run.`
 
-The purpose of the participant is routing. It turns Chat commands into structured workflow runs, while still allowing normal Chat to handle freeform prompts when appropriate.
+These are natural-language requests, not slash commands; model-driven selection is not guaranteed in every chat mode. `operation: "list"` discovers Actions without executing them. `operation: "run"` requires `actionId` and executes through the shared service. Optional `inputs` are keyed by workflow input ID and contain strings or supported typed context objects. `additionalInstructions` is separate from resolved context, while `runOutputUri` identifies an existing saved result for continuation. Credentials stay in existing integration storage, not tool inputs.
+
+UI commands send regular turns to the current chat. Choose **Plan Next Steps** on an eligible saved output, then **Execute** on the plan. VS Code 1.131 and newer keep your draft and attachments.
+
+Both entry paths use the same service. The chat reports completion, cancellation, failure or a need for attention and links to a saved run when available. Publishing, pushing, and committing are not automatic consequences of generation.
+
+The YAML-backed `transcribe-audio` Action appears alongside other Actions in the grouped Tree and **Run AI Action** picker. Use `#cmsisDevActions Run transcribe-audio` in standard Chat or the retained **Transcribe Audio** Command Palette command. Its native handler opens the recording picker (`inputs: []`), while its YAML `promptTemplate` controls the executive-summary body. Confirmation, optional media-tool installation, cancellation, and temporary-media cleanup are preserved. There is no separate transcription Chat tool.
 
 ### Language Model Provider
 
-CMSIS-Dev can provide models through an OpenAI-compatible API using an OpenAI API key.
+For text Actions, the calling conversation supplies the model and authentication. With [Codex](../README.md#connect-codex), choose the harness and its model before the first prompt. Start a new chat when changing providers. The optional CMSIS-Dev proxy is a separate provider. The Arm proxy requires Arm network access, sometimes via VPN, and a provider key. Transcribe Audio also needs the key for the audio upload.
 
-The provider can discover available models from the configured API endpoint and expose them through VS Code's model picker. This gives the team control over which models are available, while keeping model selection inside the normal VS Code Chat experience.
+The provider discovers models from the configured API endpoint and exposes them in VS Code's picker. Action prompts return to the current agent, so each turn uses the model selected in that chat.
 
 The design keeps model transport separate from workflow definitions. A workflow does not need to know whether the model is provided by VS Code, a hosted OpenAI-compatible service, or another future provider.
-
-### MCP Server
-
-The bundled MCP server exposes compatible workflows as MCP tools.
-
-Its purpose is interoperability with AI agents and clients that understand Model Context Protocol. Instead of copying workflow prompts into each AI client, the MCP server lets those clients discover and invoke the same workflow catalog.
-
-The MCP server focuses on prompt materialization:
-
-- Load the workflow catalog.
-- Register one tool per compatible workflow.
-- Resolve supported context inputs.
-- Return the rendered prompt as tool output.
-
-It does not need to own the VS Code UI, run persistence, or follow-up actions. Those remain extension responsibilities.
-
-### CLI
-
-The CLI provides a non-interactive path for automation.
-
-It can render a workflow prompt from explicit arguments, environment variables, and supported context flags. This is important for CI because CI jobs should not depend on VS Code UI interactions.
-
-Example use cases:
-
-- Render a PR review prompt during CI.
-- Render a CI failure explanation prompt from a GitHub Actions run id.
-- Validate that workflow templates can be loaded and rendered.
-- Compare output quality across workflow versions in scripted experiments.
-
-The CLI is a step toward a single source of truth: the same workflow definitions can serve interactive development, agent integration, and automation.
 
 ## Separation of Concerns
 
@@ -270,7 +254,7 @@ flowchart LR
   Context([Context providers\nwhat data to collect]):::context
   Core((Workflow core\nhow to render)):::core
   Surface([Surface adapters\nwhere it runs]):::surface
-  Model([Model adapters\nwho generates]):::model
+  Model([Calling chat\nwho generates]):::model
   Persistence([Run persistence\nwhat happened]):::persistence
 
   Workflow --> Core
@@ -283,8 +267,8 @@ flowchart LR
   C1([GitHub PR context]):::example
   C2([local git diff]):::example
   S1([VS Code view]):::example
-  S2([MCP tool]):::example
-  S3([CLI render]):::example
+  S2([Native Actions tool]):::example
+  S3([SCM / Runs commands]):::example
 
   W1 -.-> Workflow
   C1 -.-> Context
@@ -322,32 +306,32 @@ That matters because teams need repeatability. A useful workflow should not depe
 
 ### Advantages
 
-- Reuse: the same workflow can run from VS Code, Chat, MCP, CLI, and future CI jobs.
+- Reuse: the same workflow runs through direct VS Code commands and native tool-enabled Chat.
 - Governance: golden workflows can be reviewed and committed to the mainstream repository.
 - Experimentation: local overrides allow temporary improvements without breaking shared behavior.
 - Consistency: context gathering and prompt rendering are shared across surfaces.
 - Developer fit: VS Code integration keeps workflows close to code, git, debugging, testing, and review.
-- Automation fit: CLI and MCP support non-UI scenarios and future pipeline usage.
+- Predictable execution: direct commands and Chat share context validation, persistence, cancellation, and explicit follow-up boundaries.
 - Observability: run metadata creates a foundation for measuring cost, latency, and quality.
 
 ## Comparison With Alternatives
 
 | Alternative | Description | Strengths | Limitations compared with CMSIS-Dev |
 | --- | --- | --- | --- |
-| Plain prompt documents | Store prompts in markdown or wiki pages and copy them into Chat. | Simple, low tooling cost. | Manual context gathering, weak repeatability, no run metadata, no automation path. |
+| Plain prompt documents | Store prompts in markdown or wiki pages and copy them into Chat. | Simple, low tooling cost. | Manual context gathering, weak repeatability, no integrated saved-run metadata. |
 | Ad hoc scripts | Write scripts for each task, such as PR review or issue explanation. | Can be automated and customized deeply. | Workflow logic fragments across scripts; hard to expose naturally in VS Code Chat; less discoverable for developers. |
 | CI-only AI jobs | Run AI workflows only in GitHub Actions or another CI system. | Good repeatability and centralized control. | Slow feedback loop; not integrated with local development; harder to iterate on workflows. |
-| VS Code commands only | Build each AI action as custom extension code. | Strong editor integration. | Each workflow requires code changes; less reusable outside VS Code; harder to distribute as team-editable assets. |
+| VS Code commands only | Build each AI action as custom extension code. | Strong editor integration. | Each workflow requires code changes; harder to distribute as team-editable assets or discover from Chat. |
 | MCP-only tools | Expose AI workflows only as MCP tools. | Good agent interoperability. | Does not provide a first-class VS Code developer experience by itself; less visible to developers. |
-| CMSIS-Dev workflow architecture | Declarative workflows with VS Code, Chat, MCP, and CLI adapters. | Shared source of truth, local overrides, editor integration, automation path, measurable runs. | Requires maintaining workflow schema, context providers, and distribution rules. |
+| CMSIS-Dev workflow architecture | Declarative workflows with direct VS Code commands and a native Chat Actions tool. | Shared source of truth, local overrides, editor integration, discoverable Actions, measurable saved runs. | Requires VS Code and a tool-enabled chat mode for Chat invocation; external headless execution is not provided. |
 
-The alternatives are valid in specific contexts. CMSIS-Dev combines their strongest properties: editor-native development, source-controlled workflow assets, agent interoperability, and automation readiness.
+The alternatives are valid in specific contexts. CMSIS-Dev combines their strongest properties: editor-native development, source-controlled workflow assets, native Chat discovery, and persistent results. A local MCP client can use the tool while the owning VS Code window is open. Standalone headless CI execution is not provided.
 
 ## Initial MVP Use Cases
 
 ### Review Local Changes
 
-The workflow collects local git changes, compares them against the default branch, includes relevant diffs and repository metadata, and asks the model for a review. This is useful before creating a PR.
+Review Changes prepares a staged selection and compares its captured index with `HEAD`. **Commit Changes** on that review commits the verified snapshot. Standalone **Commit Changes** instead selects whole files.
 
 ### Review Pull Request
 
@@ -355,7 +339,7 @@ The workflow fetches PR metadata and changed files from GitHub, renders a review
 
 ### Create Pull Request
 
-The workflow uses local changes, PR templates, and prior review output to draft a PR title and body. This turns review insight into a structured contribution artifact.
+Create PR compares committed branch changes with the default branch. It uses repository templates and a matching staged review when available. Uncommitted changes stay out. **Submit PR** asks for confirmation before publishing a draft.
 
 ### Explain Issue
 
@@ -365,33 +349,24 @@ The workflow fetches issue metadata, comments, and linked references to help a d
 
 The workflow collects GitHub Actions run context, failing jobs, and log excerpts to produce a focused diagnosis.
 
+### Create Demo
+
+Create Demo pins the Git revision and saves an editable storyboard. **Render Demo Video** verifies the scenes in an offline VS Code instance before recording them in a fresh editor. **Open Demo Video** plays the result. This is a two-step workflow: producing a storyboard alone does not produce a video.
+
 ## Metrics and Observability
 
-CMSIS-Dev already stores run metadata such as:
-
-- `startedAt`
-- `completedAt`
-- `elapsedMs`
-- `generationMs`
-- `promptTokens`
-- `outputTokens`
-- `totalTokens`
-- `promptCharacters`
-- `outputCharacters`
-- workflow id, model name, engine, output path, and reasoning path
-
-These fields are enough to start measuring the MVP without adding a large analytics system.
+Prompt-based runs record elapsed time, generation time, character counts and workflow identity. The calling chat is identified as **Active Chat**; the Actions tool does not supply the underlying model ID or token counts. Other receipts differ: a commit records its hash and files, and transcription records media duration and reported audio usage.
 
 The VS Code Chat Diagnostics view separately reports recent proxy request usage by chat session, including internal requests. Its token totals cover retained requests only: cached tokens are included in input, reasoning tokens are included in output, and missing provider usage is not treated as zero. Token totals can help investigate usage but are not a monetary cost calculation without model-specific rates.
 
-Recommended MVP metrics:
+Possible evaluation metrics, not a list of built-in reports:
 
 | Metric | Why it matters |
 | --- | --- |
 | Runs per workflow | Shows which workflows are actually useful. |
 | Median and p95 elapsed time | Shows developer experience and latency impact. |
 | Median and p95 generation time | Separates model latency from input collection and file work. |
-| Tokens per workflow | Estimates cost and identifies prompts that are too large. |
+| Tokens per workflow | Requires attributable provider usage; do not infer cost from character counts. |
 | Output size | Helps detect overly verbose or empty outputs. |
 | Cancellation rate | Indicates confusing input flows or slow workflows. |
 | Follow-up usage rate | Shows whether outputs lead to useful actions such as PR creation or comments. |
@@ -420,16 +395,17 @@ Future metrics can combine metadata with developer feedback:
 
 ### Workflow Authoring
 
-- Provide a workflow authoring wizard.
-- Add preview rendering inside VS Code.
+- Extend the existing Create Action Workflow wizard with template previews.
 - Add sample input fixtures for each workflow.
 - Add tests that compare rendered prompts against expected snapshots.
 - Add schema-driven completion and hover help for workflow YAML.
 
-### CI and Automation
+### Future CI and Automation
 
-- Add documented CI recipes for rendering workflows in GitHub Actions.
-- Add a mode that runs a workflow and posts output as a PR comment.
+These ideas require a separately designed execution interface; the current MVP runs Actions inside VS Code.
+
+- Explore a dedicated headless execution interface for GitHub Actions.
+- Define explicit credentials, output persistence, and publishing approvals for any future CI integration.
 - Add baseline comparisons for workflow output across model versions.
 - Add batch execution for evaluating multiple workflows against test fixtures.
 
@@ -449,7 +425,7 @@ Future metrics can combine metadata with developer feedback:
 
 ### Security and Trust
 
-- Make secret handling explicit for GitHub and model API keys.
+- Explain which credential source is active without displaying secret values.
 - Add trust prompts for workspace-provided workflow overrides.
 - Add allowlists for context providers that can access local files or repository data.
 - Redact sensitive values from saved reasoning and metadata where needed.
@@ -458,6 +434,6 @@ Future metrics can combine metadata with developer feedback:
 
 CMSIS-Dev is not only a VS Code extension with a few AI commands. It is an architecture for turning repeated AI-assisted development practices into shared, versioned, measurable workflows.
 
-The MVP proves the core idea in a realistic environment: GitHub repositories, VS Code development, local git changes, pull requests, issues, CI failures, model selection, saved outputs, and automation-ready prompt rendering.
+The MVP proves the core idea in a realistic environment: GitHub repositories, VS Code development, local git changes, pull requests, issues, CI failures, CMSIS-Dev model selection, native Chat Actions, and saved outputs with explicit follow-ups.
 
 The next step is to grow the workflow catalog and distribution model while preserving the separation of concerns that makes the current MVP extensible.

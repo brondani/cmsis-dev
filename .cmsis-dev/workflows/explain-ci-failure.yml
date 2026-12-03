@@ -1,13 +1,15 @@
 # yaml-language-server: $schema=../workflow.schema.json
 id: explain-ci-failure
 title: Explain CI Failure
-description: Fetch a GitHub workflow run and explain why it is failing.
+description: Diagnose a failed GitHub Actions run from its job logs.
 type: explain-ci-failure
 followUps:
   - openReasoning
+  - openWorkflowRun
+  - fixInChat
 inputs:
   - id: workflowRun
-    label: GitHub Workflow Run URL
+    label: GitHub Workflow Run
     type: github-workflow-run-context
     required: true
 promptTemplate: |
@@ -30,6 +32,7 @@ promptTemplate: |
   Workflow run: #{{workflowRunNumber}} {{workflowRunTitle}}
   Event: {{workflowRunEvent}}
   Branch: {{workflowRunBranch}}
+  Run commit: {{workflowRunSha}}
   Status: {{workflowRunStatus}}
   Conclusion: {{workflowRunConclusion}}
   Actor: @{{workflowRunActor}}

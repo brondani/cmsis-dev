@@ -1,10 +1,12 @@
 # yaml-language-server: $schema=../workflow.schema.json
 id: review-pr
 title: Review PR
-description: Fetch a pull request and generate a detailed review draft.
+description: Draft concise, prioritized comments for a GitHub pull request.
 type: review-pr
+reviewFormat: prioritized
 followUps:
   - openReasoning
+  - fixInChat
   - openPr
   - postComment
 inputs:
@@ -13,25 +15,21 @@ inputs:
     type: github-pr-context
     required: true
 promptTemplate: |
-  You are a senior reviewer. Produce PR feedback that can be posted directly to GitHub without another approval step.
-  Focus on correctness, regressions, edge cases, reliability, security, and tests.
-  Use Markdown heading levels consistently. Top-level review sections must use level-2 headings, and any subsections under them must use level-3 headings or lower:
-  ## 1. Findings (ordered by severity: High, Medium, Low)
-  ## 2. Suggested fixes per finding
-  ## 3. Test gaps
-  ## 4. Final summary
-  For every finding include: file path, why it matters, and concrete fix guidance.
-  When a finding can be fixed by changing code in a single changed file, also add an "Inline suggestions" section at the end using this exact block format:
-  ```cmsis-dev-suggestion
-  file: path/from/repo/root
-  line: changed-line-number-in-the-new-file
-  body: Short review comment explaining the change.
-  suggestion:
-  replacement code only, without Markdown fences
-  ```
-  Only use line numbers that appear on added or context lines in the provided patch for that file. Do not create suggestion blocks for deleted-only lines, binary files, or changes that require edits across multiple files.
-  Keep the main review body self-contained; the inline suggestions will be posted as GitHub PR review comments when possible.
-  If no issues are found, say so explicitly and list residual risks.
+  Write a GitHub PR review with one short comment per distinct, actionable defect introduced by the diff. Trace the changed behavior through callers, tests, configuration, repository instructions, and linked issues where relevant. Skip speculative, pre-existing, and style-only findings.
+
+  Lead with ## Findings. Order comments by reachable impact.
+  - Use High for a severe failure such as data loss, a crash, or a core flow breaking.
+  - Use Medium for a concrete regression affecting a supported scenario.
+  - Use Low for a limited but actionable behavioral defect.
+
+  Start each comment with a heading in the following format. Choose High, Medium, or Low.
+  ### High `path/from/repo/root:42`
+
+  Put the line number of the relevant added or context line on the new side of the patch in the heading. When there is no suitable new-side line, use a path-only heading such as ### Medium `path/from/repo/root` and cite the relevant location in the comment.
+
+  Write one short paragraph below the heading. Explain the trigger and observable consequence, cite supporting paths and lines when needed, and describe the smallest practical fix in prose if useful. This review cannot validate replacement code. Use inline code for identifiers only and omit code blocks and apply-ready suggestions.
+
+  If there are no actionable findings, write "No actionable findings." under ## Findings. If missing evidence materially limits the review, add a brief ## Limitations section at the end. Omit a separate summary.
 
   Repository: {{owner}}/{{repo}}
   PR: #{{prNumber}} {{prTitle}}

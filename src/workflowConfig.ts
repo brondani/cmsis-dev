@@ -1,12 +1,17 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { parse, stringify } from "yaml";
-import { WorkflowDefinition, WorkflowFollowUp } from "./types";
+import { isMap, isScalar, isSeq, parse, parseDocument, stringify, type Node } from "yaml";
+import { COMMIT_ACTION_ID } from "./commitActionDefinition";
+import { WorkflowDefinition } from "./types";
+import { normalizedBuiltinWorkflowTypes, workflowDocumentSchema, workflowSchema } from "./workflowSchema";
+
+import { resolveWorkflowFollowUps } from "./workflowCore";
+import { interactiveActions } from "./actionDefinitions";
 
 export const DEFAULT_WORKFLOW_CONFIG_PATH = ".cmsis-dev/workflows";
 const WORKFLOW_SCHEMA_FILENAME = "workflow.schema.json";
-const DEFAULT_OUTPUT_FOLLOW_UPS: readonly WorkflowFollowUp[] = ["openReasoning"];
+
 
 type StarterWorkflowAssets = {
   workflows: WorkflowDefinition[];
@@ -70,7 +75,105 @@ export async function loadWorkflowDefinitions(): Promise<WorkflowDefinition[]> {
   const workspaceWorkflows =
     workspaceWorkflowConfigUri?.scheme === "file" ? await readWorkflowDefinitions(workspaceWorkflowConfigUri.fsPath) : [];
 
-  return normalizeWorkflows(mergeWorkflowDefinitions(starterAssets.workflows, workspaceWorkflows));
+  return mergeWorkflowDefinitions(starterAssets.workflows, workspaceWorkflows)
+    .filter((workflow) => workflow.id !== "commit-message" && workflow.type !== "commit-message")
+    .map((workflow) => normalizeWorkflow(workflow, starterAssets.workflowsById));
+}
+
+export async function resolveNewWorkflowConfigUri(): Promise<vscode.Uri | undefined> {
+  return await resolveWorkspaceWorkflowConfigUri() ?? await resolveWorkspaceWorkflowConfigUri(true);
+}
+
+export function isNewWorkflowId(id: string): boolean {
+  return id.length <= 80 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id);
+}
+
+export async function listUnavailableWorkflowIds(): Promise<Set<string>> {
+  const workflows = await loadWorkflowDefinitions();
+  return new Set([COMMIT_ACTION_ID, ...interactiveActions.keys(), "commit-message", ...workflows.flatMap(({ id }) => typeof id === "string" ? [id.toLowerCase()] : [])]);
+}
+
+export async function saveNewWorkspaceWorkflow(config: vscode.Uri, workflow: WorkflowDefinition): Promise<vscode.Uri> {
+  const current = await resolveNewWorkflowConfigUri();
+  if (config.scheme !== "file" || current?.toString() !== config.toString()) {
+    throw new Error("The workspace workflow location changed. Start Create Action Workflow again.");
+  }
+  const definition = workflowSchema.parse(workflow);
+  if (definition.type !== "prompt" || !definition.promptTemplate?.trim() || !isNewWorkflowId(definition.id)) {
+    throw new Error("A new Action needs a valid ID and a prompt template.");
+  }
+  if ((await listUnavailableWorkflowIds()).has(definition.id)) {
+    throw new Error(`Action ID '${definition.id}' is already in use. Choose another ID.`);
+  }
+
+  const stats = await fs.stat(config.fsPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  const isDirectory = stats ? stats.isDirectory() : !isYamlPath(config.fsPath);
+  if (stats && !isDirectory && !stats.isFile()) throw new Error("The workflow location must be a directory or a YAML file.");
+  if (stats?.isFile()) {
+    const editorDocument = await vscode.workspace.openTextDocument(config);
+    if (editorDocument.isDirty) throw new Error("Save your existing edits to the workflow file, then create the Action again.");
+    const existing = editorDocument.getText();
+    const updated = appendWorkflowToDocument(existing, definition);
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(config, new vscode.Range(editorDocument.positionAt(0), editorDocument.positionAt(existing.length)), updated);
+    if (!await vscode.workspace.applyEdit(edit) || !await editorDocument.save()) {
+      throw new Error("Could not save the workflow file. Review any pending edits in the editor.");
+    }
+    return config;
+  }
+
+  const directory = isDirectory ? config.fsPath : path.dirname(config.fsPath);
+  await fs.mkdir(directory, { recursive: true });
+  const hasParentSchema = isDirectory && await fileExists(path.join(directory, "..", WORKFLOW_SCHEMA_FILENAME));
+  const schemaReference = `${hasParentSchema ? ".." : "."}/${WORKFLOW_SCHEMA_FILENAME}`;
+  if (!hasParentSchema) {
+    const schemaPath = path.join(directory, WORKFLOW_SCHEMA_FILENAME);
+    await fs.copyFile(getBundledWorkflowSchemaPath(), schemaPath, fs.constants.COPYFILE_EXCL).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+  }
+  const filePath = isDirectory ? path.join(directory, `${definition.id}.yml`) : config.fsPath;
+  const content = renderWorkflowConfigFile(isDirectory ? definition : { workflows: [definition] }, schemaReference);
+  await fs.writeFile(filePath, content, { encoding: "utf8", flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") throw new Error(`Workflow file '${filePath}' already exists. Choose another ID or edit the existing configuration.`);
+    throw error;
+  });
+  return vscode.Uri.file(filePath);
+}
+
+function appendWorkflowToDocument(source: string, workflow: WorkflowDefinition): string {
+  const doc = parseDocument<Node>(source);
+  if (doc.errors.length) throw new Error(`Fix the workflow YAML before adding an Action. ${doc.errors[0].message}`);
+  const original = doc.toJS();
+  const workflows = doc.get("workflows", true);
+  const emptyList = isSeq(workflows) && workflows.items.length === 0 && isMap(doc.contents) && doc.contents.items.length === 1;
+  if (original !== null && !emptyList) workflowDocumentSchema.parse(original);
+  if (isSeq(workflows)) {
+    const existingIds = (original as { workflows: WorkflowDefinition[] }).workflows.map(({ id }) => id.toLowerCase());
+    if (existingIds.includes(workflow.id)) throw new Error(`Action ID '${workflow.id}' is already in use.`);
+    if (emptyList) workflows.flow = false;
+    workflows.add(doc.createNode(workflow));
+  } else {
+    const previous = doc.has("workflow") ? doc.get("workflow", true) : doc.contents;
+    if (original !== null && String(isMap(previous) ? previous.get("id") : "").toLowerCase() === workflow.id) {
+      throw new Error(`Action ID '${workflow.id}' is already in use.`);
+    }
+    const firstKey = isMap(doc.contents) ? doc.contents.items[0]?.key : undefined;
+    if (isScalar(firstKey) && firstKey.commentBefore) {
+      doc.commentBefore = [doc.commentBefore, firstKey.commentBefore].filter(Boolean).join("\n");
+      firstKey.commentBefore = undefined;
+    }
+    doc.contents = doc.createNode({ workflows: [] });
+    const list = doc.get("workflows", true);
+    if (!isSeq(list)) throw new Error("Could not prepare the workflow list.");
+    if (original !== null) list.add(previous);
+    list.add(doc.createNode(workflow));
+  }
+  workflowDocumentSchema.parse(doc.toJS());
+  return doc.toString();
 }
 
 export async function initializeWorkflowConfig(): Promise<vscode.Uri | undefined> {
@@ -444,8 +547,8 @@ async function initializeWorkflowConfigDirectory(workflowConfigDir: string): Pro
   return vscode.Uri.file(workflowConfigDir);
 }
 
-function renderWorkflowConfigFile(content: { workflows: WorkflowDefinition[] }): string {
-  return `# yaml-language-server: $schema=./${WORKFLOW_SCHEMA_FILENAME}\n${stringify(content)}`;
+function renderWorkflowConfigFile(content: WorkflowDefinition | { workflows: WorkflowDefinition[] }, schemaReference = `./${WORKFLOW_SCHEMA_FILENAME}`): string {
+  return `# yaml-language-server: $schema=${schemaReference}\n${stringify(content)}`;
 }
 
 async function writeWorkflowSchemaFileForConfigPath(targetPath: string): Promise<void> {
@@ -470,7 +573,7 @@ function mergeWorkflowDefinitions(
   }
 
   for (const workflow of workspaceWorkflows) {
-    if (!workflow.id) {
+    if (!workflow?.id) {
       continue;
     }
 
@@ -485,7 +588,7 @@ function dedupeWorkflowDefinitions(workflows: WorkflowDefinition[], sourceLabel:
   const duplicates = new Set<string>();
 
   for (const workflow of workflows) {
-    if (!workflow.id) {
+    if (!workflow?.id) {
       continue;
     }
 
@@ -520,140 +623,24 @@ function isYamlPath(targetPath: string): boolean {
   return extension === ".yml" || extension === ".yaml";
 }
 
-async function normalizeWorkflows(workflows: WorkflowDefinition[]): Promise<WorkflowDefinition[]> {
-  const starterAssets = await getStarterWorkflowAssets();
-  const starterById = starterAssets.workflowsById;
+function normalizeWorkflow(workflow: WorkflowDefinition, starters: Map<string, WorkflowDefinition>): WorkflowDefinition {
+  if (workflow.followUps !== undefined && !Array.isArray(workflow.followUps)) return workflow;
+  if (workflow.promptTemplate !== undefined && typeof workflow.promptTemplate !== "string") return workflow;
+  const kind = workflow.id === "transcribe-audio" ? workflow.id
+    : [...normalizedBuiltinWorkflowTypes].find((type) => workflow.id === type || workflow.type === type);
+  const starter = kind && starters.get(kind);
+  if (!starter) return { ...workflow, followUps: resolveWorkflowFollowUps(workflow) };
 
-  return workflows.map((workflow) => {
-    if (workflow.id === "review-pr" || workflow.type === "review-pr") {
-      const starter = starterById.get("review-pr");
-      const hasPrContextInput = (workflow.inputs ?? []).some((input) => input.type === "github-pr-context");
-      const inputs = hasPrContextInput
-        ? workflow.inputs
-        : [
-            {
-              id: "pr",
-              label: "Pull Request",
-              type: "github-pr-context" as const,
-              required: true
-            },
-            ...(workflow.inputs ?? [])
-          ];
-
-      return {
-        ...workflow,
-        inputs,
-        promptTemplate: workflow.promptTemplate?.trim() ? workflow.promptTemplate : starter?.promptTemplate,
-        followUps: normalizeFollowUps(workflow.followUps, starter?.followUps ?? DEFAULT_OUTPUT_FOLLOW_UPS)
-      };
-    }
-
-    if (workflow.id === "review-changes" || workflow.type === "review-changes") {
-      const starter = starterById.get("review-changes");
-      const hasLocalChangesInput = (workflow.inputs ?? []).some((input) => input.type === "git-local-changes-context");
-      const inputs = hasLocalChangesInput
-        ? workflow.inputs
-        : [
-            {
-              id: "localChanges",
-              label: "Repository",
-              type: "git-local-changes-context" as const,
-              required: true
-            },
-            ...(workflow.inputs ?? [])
-          ];
-
-      return {
-        ...workflow,
-        inputs,
-        promptTemplate: workflow.promptTemplate?.trim() ? workflow.promptTemplate : starter?.promptTemplate,
-        followUps: normalizeFollowUps(workflow.followUps, starter?.followUps ?? DEFAULT_OUTPUT_FOLLOW_UPS)
-      };
-    }
-
-    if (workflow.id === "create-pr" || workflow.type === "create-pr" || workflow.id === "commit-message" || workflow.type === "commit-message") {
-      const starter = starterById.get(workflow.id === "commit-message" || workflow.type === "commit-message" ? "commit-message" : "create-pr");
-      const hasLocalChangesInput = (workflow.inputs ?? []).some((input) => input.type === "git-local-changes-context");
-      const inputs = hasLocalChangesInput
-        ? workflow.inputs
-        : [
-            {
-              id: "localChanges",
-              label: "Repository",
-              type: "git-local-changes-context" as const,
-              required: true
-            },
-            ...(workflow.inputs ?? [])
-          ];
-
-      return {
-        ...workflow,
-        inputs,
-        promptTemplate: workflow.promptTemplate?.trim() ? workflow.promptTemplate : starter?.promptTemplate,
-        followUps: normalizeFollowUps(workflow.followUps, starter?.followUps ?? DEFAULT_OUTPUT_FOLLOW_UPS)
-      };
-    }
-
-    if (workflow.id === "explain-issue" || workflow.type === "explain-issue") {
-      const starter = starterById.get("explain-issue");
-      const hasIssueContextInput = (workflow.inputs ?? []).some((input) => input.type === "github-issue-context");
-      const inputs = hasIssueContextInput
-        ? workflow.inputs
-        : [
-            {
-              id: "issue",
-              label: "GitHub Issue",
-              type: "github-issue-context" as const,
-              required: true
-            },
-            ...(workflow.inputs ?? [])
-          ];
-
-      return {
-        ...workflow,
-        inputs,
-        promptTemplate: workflow.promptTemplate?.trim() ? workflow.promptTemplate : starter?.promptTemplate,
-        followUps: normalizeFollowUps(workflow.followUps, starter?.followUps ?? DEFAULT_OUTPUT_FOLLOW_UPS)
-      };
-    }
-
-    if (workflow.id === "explain-ci-failure" || workflow.type === "explain-ci-failure") {
-      const starter = starterById.get("explain-ci-failure");
-      const hasWorkflowRunContextInput = (workflow.inputs ?? []).some((input) => input.type === "github-workflow-run-context");
-      const inputs = hasWorkflowRunContextInput
-        ? workflow.inputs
-        : [
-            {
-              id: "workflowRun",
-              label: "GitHub Workflow Run",
-              type: "github-workflow-run-context" as const,
-              required: true
-            },
-            ...(workflow.inputs ?? [])
-          ];
-
-      return {
-        ...workflow,
-        inputs,
-        promptTemplate: workflow.promptTemplate?.trim() ? workflow.promptTemplate : starter?.promptTemplate,
-        followUps: normalizeFollowUps(workflow.followUps, starter?.followUps ?? DEFAULT_OUTPUT_FOLLOW_UPS)
-      };
-    }
-
-    return {
-      ...workflow,
-      followUps: normalizeFollowUps(workflow.followUps, DEFAULT_OUTPUT_FOLLOW_UPS)
-    };
-  });
-}
-
-function normalizeFollowUps(
-  followUps: WorkflowFollowUp[] | undefined,
-  fallback: readonly WorkflowFollowUp[]
-): WorkflowFollowUp[] {
-  const allowed = new Set<WorkflowFollowUp>(["openReasoning", "openPr", "openIssue", "postComment", "submitPr", "commitChanges"]);
-  const normalized = Array.from(
-    new Set((followUps ?? [...fallback]).filter((followUp) => allowed.has(followUp)))
-  ) as WorkflowFollowUp[];
-  return normalized.length > 0 ? normalized : [...fallback];
+  // A workspace can rename the input. Match the context type before adding a bundled default.
+  const inputs = workflow.inputs ?? [];
+  if (!Array.isArray(inputs) || inputs.some((input) => !input || typeof input !== "object")) return workflow;
+  const missing = starter.inputs.filter((expected) => !inputs.some((input) => input.type === expected.type));
+  const customPrompt = workflow.promptTemplate?.trim();
+  return {
+    ...workflow,
+    ...(missing.length ? { inputs: [...missing, ...inputs] } : {}),
+    promptTemplate: customPrompt ? workflow.promptTemplate : starter.promptTemplate,
+    ...(kind === "review-pr" && !customPrompt && !workflow.reviewFormat ? { reviewFormat: starter.reviewFormat } : {}),
+    followUps: resolveWorkflowFollowUps(workflow, starter.followUps)
+  };
 }

@@ -50,7 +50,10 @@
       "properties": {
         "id": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "not": {
+            "const": "commit-changes"
+          }
         },
         "title": {
           "type": "string",
@@ -67,6 +70,10 @@
         "promptTemplate": {
           "type": "string"
         },
+        "reviewFormat": {
+          "const": "prioritized",
+          "description": "Format Review PR output as prioritized text-only findings."
+        },
         "followUps": {
           "type": "array",
           "uniqueItems": true,
@@ -76,20 +83,46 @@
               "openReasoning",
               "openPr",
               "openIssue",
+              "openWorkflowRun",
               "postComment",
               "submitPr",
-              "commitChanges"
+              "commitChanges",
+              "openDemoStoryboard",
+              "renderDemoVideo",
+              "fixInChat"
             ]
           }
         },
         "inputs": {
           "type": "array",
-          "minItems": 1,
           "items": {
             "$ref": "#/definitions/workflowInput"
           }
         }
+      },
+      "if": {
+        "anyOf": [
+          { "properties": { "id": { "const": "transcribe-audio" } } },
+          { "properties": { "type": { "const": "transcribe-audio" } } }
+        ]
+      },
+      "then": {
+        "properties": {
+          "id": { "const": "transcribe-audio" },
+          "type": { "const": "transcribe-audio" },
+          "inputs": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "anyOf": [
+          { "properties": { "inputs": { "minItems": 1 } } },
+          { "properties": { "id": { "$ref": "#/definitions/inheritsContextInput" } } },
+          { "properties": { "type": { "$ref": "#/definitions/inheritsContextInput" } } }
+        ]
       }
+    },
+    "inheritsContextInput": {
+      "enum": ["review-pr", "review-changes", "create-pr", "explain-issue", "explain-ci-failure", "review-commit", "plan-next-steps"]
     },
     "workflowInput": {
       "type": "object",
@@ -115,7 +148,8 @@
             "github-issue-context",
             "git-local-changes-context",
             "run-output-context",
-            "github-workflow-run-context"
+            "github-workflow-run-context",
+            "git-commit-context"
           ]
         },
         "placeholder": {

@@ -2,47 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { parseDocument } from "yaml";
-import { z } from "zod";
 import { resolveWorkflowConfigUri } from "./workflowConfig";
-
-const workflowInputTypeSchema = z.enum(["text", "github-pr-context", "github-issue-context", "git-local-changes-context", "run-output-context", "github-workflow-run-context"]);
-const workflowFollowUpSchema = z.enum(["openReasoning", "openPr", "openIssue", "postComment", "submitPr", "commitChanges"]);
-
-const workflowInputSchema = z
-  .object({
-    id: z.string().min(1, "Input id is required."),
-    label: z.string().min(1, "Input label is required."),
-    type: workflowInputTypeSchema.optional(),
-    placeholder: z.string().optional(),
-    required: z.boolean().optional()
-  })
-  .strict();
-
-const workflowSchema = z
-  .object({
-    id: z.string().min(1, "Workflow id is required."),
-    title: z.string().min(1, "Workflow title is required."),
-    description: z.string().min(1, "Workflow description is required."),
-    type: z.string().min(1, "Workflow type is required."),
-    inputs: z.array(workflowInputSchema).min(1, "At least one input is required."),
-    promptTemplate: z.string().optional(),
-    followUps: z.array(workflowFollowUpSchema).optional()
-  })
-  .strict();
-
-const workflowDocumentSchema = z.union([
-  workflowSchema,
-  z
-    .object({
-      workflow: workflowSchema
-    })
-    .strict(),
-  z
-    .object({
-      workflows: z.array(workflowSchema).min(1, "At least one workflow is required.")
-    })
-    .strict()
-]);
+import { workflowDocumentSchema } from "./workflowSchema";
 
 export function createWorkflowDiagnosticCollection(): vscode.DiagnosticCollection {
   return vscode.languages.createDiagnosticCollection("cmsisDevWorkflows");
@@ -177,7 +138,7 @@ function isWorkflowDocumentPath(candidatePath: string, workflowConfigPath: strin
   return normalizedCandidate.startsWith(`${normalizedConfig}${path.sep}`);
 }
 
-function findIssueRange(document: vscode.TextDocument, parsed: ReturnType<typeof parseDocument>, issuePath: (string | number)[]): vscode.Range {
+function findIssueRange(document: vscode.TextDocument, parsed: ReturnType<typeof parseDocument>, issuePath: PropertyKey[]): vscode.Range {
   const directNode = getNodeAtPath(parsed, issuePath);
   if (directNode?.range) {
     return toRange(document, directNode.range[0], directNode.range[1]);
@@ -191,7 +152,7 @@ function findIssueRange(document: vscode.TextDocument, parsed: ReturnType<typeof
   return toRange(document, parsed.contents?.range?.[0], parsed.contents?.range?.[1]);
 }
 
-function getNodeAtPath(parsed: ReturnType<typeof parseDocument>, issuePath: (string | number)[]): { range?: [number, number, number?] } | undefined {
+function getNodeAtPath(parsed: ReturnType<typeof parseDocument>, issuePath: PropertyKey[]): { range?: [number, number, number?] } | undefined {
   try {
     return parsed.getIn(issuePath, true) as { range?: [number, number, number?] } | undefined;
   } catch {

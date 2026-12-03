@@ -1,25 +1,26 @@
-import * as cp from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { ActionsProvider } from "./actionsProvider";
-import { runAudioTranscription } from "./workflows/audioTranscription";
+import { ActionsProvider, getActionThemeIcon } from "./actionsProvider";
+import { requestActionInChat } from "./actionChat";
+import { ActionsMcp } from "./actionsMcp";
+import { ACTIONS_TOOL_NAME, ActionsTool } from "./actionsTool";
 import { ChatDiagnosticsProvider } from "./chatDiagnosticsProvider";
 import { clearOpenChatDiagnosticsTraces, openChatDiagnosticsTrace } from "./chatDiagnosticsTracePanel";
-import { openWorkflowInChat, registerCmsisDevChatParticipant } from "./chatParticipant";
+import { createActionWorkflow } from "./createWorkflow";
 import {
   manageCmsisDevLanguageModelProvider,
   refreshCmsisDevLanguageModelProvider,
   registerCmsisDevLanguageModelProvider
 } from "./languageModelProvider";
 import { getRelatedRunFilePaths, RunOutputItem, RunsProvider } from "./runsProvider";
-import { pruneSavedRuns } from "./runRetention";
+import { continueRebaseInChat } from "./runOutputChat";
+import { isRunWritePending, pruneSavedRuns } from "./runRetention";
 import { clearGitHubToken, getGitHubToken, initializeSecretStorage, setGitHubToken } from "./secrets";
 import { WorkflowDefinition } from "./types";
 import { createWorkflowDiagnosticCollection, refreshWorkflowDiagnostics, validateWorkflowTextDocument } from "./workflowDiagnostics";
 import { WorkflowsProvider } from "./workflowsProvider";
 import {
-  DEFAULT_WORKFLOW_CONFIG_PATH,
   getConfiguredWorkflowConfigPath,
   initializeWorkflowConfig,
   loadWorkflowDefinitions,
@@ -29,15 +30,27 @@ import {
 import {
   commitChangesForActiveOutput,
   commitChangesForOutputUri,
+  createPrForActiveOutput,
+  createPrForOutputUri,
+  executeSavedRun,
+  fixInChatForActiveOutput,
+  fixInChatForOutputUri,
   getActiveOutputFollowUpState,
+  getOutputFollowUpStateForUri,
   openIssueForActiveOutput,
   openIssueForOutputUri,
   openPrForActiveOutput,
   openPrForOutputUri,
   openReasoningForActiveOutput,
   openReasoningForOutputUri,
+  openWorkflowRunForActiveOutput,
+  openWorkflowRunForOutputUri,
   postCommentForActiveOutput,
   postCommentForOutputUri,
+  reviewCommitForActiveOutput,
+  reviewCommitForOutputUri,
+  startWorkForActiveOutput,
+  startWorkForOutputUri,
   submitPrForActiveOutput,
   submitPrForOutputUri
 } from "./workflows/promptWorkflow";
@@ -48,8 +61,6 @@ import {
   updateConfiguredReasoningEffort
 } from "./reasoningEffort";
 import { ChatConversationDiagnostic, ChatRequestDiagnostic, resolveChatRequestDiagnostic } from "./requestDiagnostics";
-
-let mcpProcess: cp.ChildProcess | undefined;
 
 function chatDiagnosticUri(diagnostic: ChatRequestDiagnostic): vscode.Uri {
   return vscode.Uri.from({
@@ -82,14 +93,11 @@ function resolveChatConversationDiagnostic(value: unknown): ChatConversationDiag
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  let disposed = false;
-  context.subscriptions.push({
-    dispose: () => {
-      disposed = true;
-    }
-  });
-
-  initializeSecretStorage(context.secrets);
+  try {
+    await initializeSecretStorage(context.secrets);
+  } catch {
+    vscode.window.showWarningMessage("CMSIS-Dev could not initialize saved credentials. Check VS Code secret storage or configure integrations manually.");
+  }
   const languageModelProvider = registerCmsisDevLanguageModelProvider(context);
   await languageModelProvider.initializeChatDiagnostics();
   const provider = new ActionsProvider();
@@ -113,44 +121,47 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   const workflowsProvider = new WorkflowsProvider();
   const workflowDiagnostics = createWorkflowDiagnosticCollection();
-  const workflowWatchers = createWorkflowWatchers(getConfiguredWorkflowConfigPath());
-  const runsWatcher = await createRunsWatcher(runsProvider);
-  if (disposed) {
-    for (const workflowWatcher of workflowWatchers) {
-      workflowWatcher.dispose();
+  async function refreshCatalog(): Promise<void> {
+    await Promise.all([
+      provider.refresh(), runsProvider.refresh(), workflowsProvider.refresh(),
+      refreshWorkflowDiagnostics(workflowDiagnostics)
+    ]);
+  }
+
+  // A different workflow location can also change the sibling Runs directory.
+  // Discard stale asynchronous resolutions if settings change during a refresh.
+  let generation = 0;
+  let watchers: vscode.Disposable | undefined;
+  async function watchCatalog(): Promise<void> {
+    const current = ++generation;
+    const runsDir = await resolveWorkflowRunsDirUri();
+    if (generation !== current) return;
+    watchers?.dispose();
+    const file = createWorkflowWatcher(getConfiguredWorkflowConfigPath());
+    file.onDidCreate(watchCatalog);
+    file.onDidChange(refreshCatalog);
+    file.onDidDelete(watchCatalog);
+    const files = [file];
+    if (runsDir?.scheme === "file") {
+      const runs = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(runsDir.fsPath), "runs/*.{md,demo.webm,meta.json}")
+      );
+      const refresh = () => runsProvider.refresh();
+      runs.onDidCreate(refresh);
+      runs.onDidChange(refresh);
+      runs.onDidDelete(refresh);
+      files.push(runs);
     }
-    runsWatcher?.dispose();
-    chatDiagnosticChanged.dispose();
-    chatDiagnosticContentProvider.dispose();
-    workflowDiagnostics.dispose();
-    actionsTreeView.dispose();
-    runsTreeView.dispose();
-    chatDiagnosticsProvider.dispose();
-    chatDiagnosticsTreeView.dispose();
-    return;
+    watchers = vscode.Disposable.from(...files);
+    await refreshCatalog();
   }
 
-  for (const workflowWatcher of workflowWatchers) {
-    workflowWatcher.onDidCreate(() => {
-      void provider.refresh();
-      void runsProvider.refresh();
-      void workflowsProvider.refresh();
-      void refreshWorkflowDiagnostics(workflowDiagnostics);
-    });
-    workflowWatcher.onDidChange(() => {
-      void provider.refresh();
-      void runsProvider.refresh();
-      void workflowsProvider.refresh();
-      void refreshWorkflowDiagnostics(workflowDiagnostics);
-    });
-    workflowWatcher.onDidDelete(() => {
-      void provider.refresh();
-      void runsProvider.refresh();
-      void workflowsProvider.refresh();
-      void refreshWorkflowDiagnostics(workflowDiagnostics);
-    });
-  }
-
+  const actionsTool = new ActionsTool(context.globalStorageUri.fsPath);
+  const actionsMcp = new ActionsMcp(context, actionsTool);
+  const reportActionsMcpError = (error: unknown) => {
+    void vscode.window.showWarningMessage(`CMSIS-Dev Codex connection: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  void actionsMcp.restore().catch(reportActionsMcpError);
   context.subscriptions.push(
     chatDiagnosticChanged,
     chatDiagnosticContentProvider,
@@ -160,8 +171,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     workflowDiagnostics,
-    ...workflowWatchers,
-    ...(runsWatcher ? [runsWatcher] : []),
+    { dispose() { ++generation; watchers?.dispose(); } },
+    vscode.workspace.onDidChangeWorkspaceFolders(watchCatalog),
     vscode.workspace.onDidOpenTextDocument((document) => {
       void validateWorkflowTextDocument(document, workflowDiagnostics);
     }),
@@ -172,6 +183,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       void updateActiveOutputContexts(editor, runsProvider, runsTreeView);
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("cmsisDev.workflowConfigPath")) {
+        void watchCatalog();
+      }
       if (event.affectsConfiguration("cmsisDev.maxRetainedRuns")) {
         void pruneSavedRuns().then(() => runsProvider.refresh());
       }
@@ -181,85 +195,94 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.window.registerTreeDataProvider("cmsisDev.workflows", workflowsProvider),
     runsTreeView,
     chatDiagnosticsTreeView,
-    registerCmsisDevChatParticipant(context),
-    vscode.lm.registerTool("cmsisDevTranscribeAudio", {
-      prepareInvocation: () => ({
-        invocationMessage: "Transcribing workspace audio or video",
-        confirmationMessages: {
-          title: "Transcribe Audio",
-          message: "Select a workspace recording to transcribe and save with an executive summary?"
-        }
-      }),
-      invoke: async () => {
-        const output = await runAudioTranscription(context.globalStorageUri.fsPath);
-        return new vscode.LanguageModelToolResult([
-          new vscode.LanguageModelTextPart(output
-            ? `Audio transcription saved to ${output.fsPath}`
-            : "No audio transcription was saved.")
-        ]);
-      }
-    }),
+    actionsTool,
+    vscode.lm.registerTool(ACTIONS_TOOL_NAME, actionsTool),
+    actionsMcp,
+    vscode.workspace.onDidGrantWorkspaceTrust(() => { void actionsMcp.restore().catch(reportActionsMcpError); }),
+    vscode.commands.registerCommand("cmsisDev.configureCodexActions", () => actionsMcp.configure().catch(reportActionsMcpError)),
     vscode.commands.registerCommand("cmsisDev.initializeWorkflows", async () => {
       await initializeWorkflowConfig();
       await provider.refresh();
       await workflowsProvider.refresh();
       await runsProvider.refresh();
     }),
+    vscode.commands.registerCommand("cmsisDev.createActionWorkflow", async () => {
+      try {
+        const created = await createActionWorkflow();
+        if (!created) return;
+        await Promise.all([provider.refresh(), workflowsProvider.refresh(), refreshWorkflowDiagnostics(workflowDiagnostics)]);
+        await vscode.window.showTextDocument(created.uri, { preview: false });
+        void vscode.window.showInformationMessage(`“${created.title}” is available under Custom Actions.`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        void vscode.window.showErrorMessage(`Create Action Workflow: ${message}`);
+      }
+    }),
     vscode.commands.registerCommand("cmsisDev.runActionInChat", async (workflow?: WorkflowDefinition) => {
       const chosen = workflow ?? (await chooseWorkflow(provider));
       if (!chosen) {
         return;
       }
-      await openWorkflowInChat(chosen);
+      await requestActionInChat(chosen.id);
     }),
     vscode.commands.registerCommand("cmsisDev.transcribeAudio", async () => {
-      await runAudioTranscription(context.globalStorageUri.fsPath);
+      await requestActionInChat("transcribe-audio");
     }),
-    vscode.commands.registerCommand("cmsisDev.commitMessageInChat", async () => {
-      const workflow = await resolveWorkflowById("commit-message");
-      if (!workflow) {
-        vscode.window.showWarningMessage("The 'Commit Message' workflow is not available.");
-        return;
-      }
-      await openWorkflowInChat(workflow, { populateScmCommitInput: true });
+    vscode.commands.registerCommand("cmsisDev.createDemo", async () => {
+      await requestActionInChat("create-demo");
     }),
-    vscode.commands.registerCommand("cmsisDev.reviewChangesInChat", async () => {
+    vscode.commands.registerCommand("cmsisDev.commitChanges", async () => {
+      await requestActionInChat("commit-changes");
+    }),
+    vscode.commands.registerCommand("cmsisDev.reviewChangesInChat", async (sourceControl?: vscode.SourceControl) => {
       const workflow = await resolveWorkflowById("review-changes");
       if (!workflow) {
         vscode.window.showWarningMessage("The 'Review Changes' workflow is not available.");
         return;
       }
-      await openWorkflowInChat(workflow);
+      await requestActionInChat(workflow.id, { repositoryRootPath: getSourceControlRoot(sourceControl) });
     }),
-    vscode.commands.registerCommand("cmsisDev.planNextStepsForRunOutput", async (item?: unknown) => {
-      const targetUri = resolveRunOutputUri(item);
-      if (!targetUri) {
+    vscode.commands.registerCommand("cmsisDev.reviewCommit", async (sourceControl?: vscode.SourceControl) => {
+      const workflow = await resolveWorkflowById("review-commit");
+      if (!workflow) {
+        vscode.window.showWarningMessage("The 'Review Commit' workflow is not available.");
         return;
       }
+      await requestActionInChat(workflow.id, { repositoryRootPath: getSourceControlRoot(sourceControl) });
+    }),
+    vscode.commands.registerCommand("cmsisDev.startWork", async (sourceControl?: vscode.SourceControl) => {
+      const rootPath = getSourceControlRoot(sourceControl);
+      await requestActionInChat("start-work", rootPath ? { inputs: { rootPath } } : undefined);
+    }),
+    vscode.commands.registerCommand("cmsisDev.autoRebase", async (sourceControl?: vscode.SourceControl) => {
+      const rootPath = getSourceControlRoot(sourceControl);
+      await requestActionInChat("auto-rebase", rootPath ? { inputs: { rootPath } } : undefined);
+    }),
+    vscode.commands.registerCommand("cmsisDev.continueRebaseInChat", async (receipt: vscode.Uri | undefined, root: string, fallback: string) => {
+      try {
+        await continueRebaseInChat(receipt, root, fallback);
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Could not continue Auto Rebase in Chat: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }),
+    vscode.commands.registerCommand("cmsisDev.planNextStepsForRunOutput", async (item?: unknown) => {
       const workflow = await resolveWorkflowById("plan-next-steps");
       if (!workflow) {
         vscode.window.showWarningMessage("The 'Plan Next Steps' workflow is not available.");
         return;
       }
-      await openWorkflowInChat(workflow, { presetRunOutputUri: targetUri });
-    }),
-    vscode.commands.registerCommand("cmsisDev.attachRunOutputToChat", async (item?: unknown) => {
-      const targetUri = resolveRunOutputUri(item);
-      if (!targetUri) {
+      const targetUri = resolveRunOutputUri(item ?? vscode.window.activeTextEditor?.document.uri);
+      if (!targetUri || !(await getOutputFollowUpStateForUri(targetUri)).canPlanNextSteps) {
+        vscode.window.showWarningMessage("Select a saved review, issue explanation, or CI analysis to plan next steps.");
         return;
       }
-      const document = await vscode.workspace.openTextDocument(targetUri);
-      await vscode.window.showTextDocument(document, { preview: true, preserveFocus: true });
-
-      for (const command of ["workbench.panel.chat.view.copilot.focus", "workbench.action.chat.open"]) {
-        try {
-          await vscode.commands.executeCommand(command);
-          break;
-        } catch {
-          // Try the next chat-opening command.
-        }
-      }
+      await requestActionInChat(workflow.id, { presetRunOutputUri: targetUri });
     }),
+    ...["executeRunOutput", "executeRunOutputInChat", "attachRunOutputToChat"].map((id) =>
+      vscode.commands.registerCommand(`cmsisDev.${id}`, (item?: unknown) =>
+        executeSavedRun(resolveRunOutputUri(item ?? vscode.window.activeTextEditor?.document.uri))
+      )
+    ),
     vscode.commands.registerCommand("cmsisDev.refreshRuns", async () => {
       await runsProvider.refresh();
     }),
@@ -307,7 +330,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const document = await vscode.workspace.openTextDocument(uri);
       await showChatDiagnosticDocument(document);
     }),
-    vscode.commands.registerCommand("cmsisDev.openRunOutputPreview", async (uri: unknown) => {
+    vscode.commands.registerCommand("cmsisDev.openRunOutputPreview", async (uri: unknown, preserveFocus = false) => {
       const targetUri = toFileUri(uri);
       if (!targetUri) {
         vscode.window.showWarningMessage("Could not resolve the selected run output path.");
@@ -316,8 +339,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const document = await vscode.workspace.openTextDocument(targetUri);
       await vscode.window.showTextDocument(document, {
         preview: true,
-        preserveFocus: false
+        preserveFocus
       });
+      if (preserveFocus) return;
       const runOutputItem = await runsProvider.revealableOutputForUri(targetUri);
       if (runOutputItem) {
         await runsTreeView.reveal(runOutputItem, { select: true, focus: true });
@@ -344,7 +368,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           {
             modal: true,
             detail: [
-              "This removes the output file, its reasoning file, and its metadata file from disk.",
+              "This removes the output and its related files from disk.",
               ...detailLines
             ].join("\n")
           },
@@ -357,6 +381,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         let deletedRuns = 0;
         const failedFiles: string[] = [];
         for (const target of targets) {
+          if (isRunWritePending(target.uri.fsPath)) {
+            failedFiles.push(`${target.uri.fsPath} (run in progress)`);
+            continue;
+          }
           let deletedAnyForRun = false;
           for (const relatedPath of getRelatedRunFilePaths(target.uri.fsPath)) {
             try {
@@ -387,9 +415,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
       }
     ),
-    vscode.commands.registerCommand("cmsisDev.refreshWorkflows", async () => {
-      await workflowsProvider.refresh();
-    }),
+    vscode.commands.registerCommand("cmsisDev.refreshWorkflows", watchCatalog),
     vscode.commands.registerCommand("cmsisDev.selectReasoningEffort", async () => {
       await selectReasoningEffort(actionsTreeView);
     }),
@@ -441,26 +467,69 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const targetUri = resolveRunOutputUri(item);
       await (targetUri ? openIssueForOutputUri(targetUri) : openIssueForActiveOutput());
     }),
+    vscode.commands.registerCommand("cmsisDev.openWorkflowRunForActiveOutput", async (item?: unknown) => {
+      const targetUri = resolveRunOutputUri(item);
+      await (targetUri ? openWorkflowRunForOutputUri(targetUri) : openWorkflowRunForActiveOutput());
+    }),
+    vscode.commands.registerCommand("cmsisDev.startWorkForActiveOutput", async (item?: unknown) => {
+      const targetUri = resolveRunOutputUri(item);
+      await (targetUri
+        ? startWorkForOutputUri(targetUri)
+        : startWorkForActiveOutput());
+    }),
+    vscode.commands.registerCommand("cmsisDev.createPrForActiveOutput", async (item?: unknown) => {
+      const targetUri = resolveRunOutputUri(item);
+      await (targetUri
+        ? createPrForOutputUri(targetUri)
+        : createPrForActiveOutput());
+    }),
+    vscode.commands.registerCommand("cmsisDev.reviewCommitForActiveOutput", async (item?: unknown) => {
+      const targetUri = resolveRunOutputUri(item);
+      await (targetUri
+        ? reviewCommitForOutputUri(targetUri)
+        : reviewCommitForActiveOutput());
+    }),
     vscode.commands.registerCommand("cmsisDev.submitPrForActiveOutput", async (item?: unknown) => {
       const targetUri = resolveRunOutputUri(item);
       await (targetUri ? submitPrForOutputUri(targetUri) : submitPrForActiveOutput());
     }),
+    vscode.commands.registerCommand("cmsisDev.fixInChatForActiveOutput", async (item?: unknown) => {
+      const targetUri = resolveRunOutputUri(item);
+      await (targetUri ? fixInChatForOutputUri(targetUri) : fixInChatForActiveOutput());
+    }),
+    vscode.commands.registerCommand("cmsisDev.openDemoStoryboard", async (item?: unknown) => {
+      const { openDemoStoryboardForRun } = await import("./workflows/createDemo");
+      await openDemoStoryboardForRun(resolveRunOutputUri(item) ?? vscode.window.activeTextEditor?.document.uri);
+    }),
+    vscode.commands.registerCommand("cmsisDev.renderDemoVideo", async (item?: unknown) => {
+      const { renderDemoForRun } = await import("./workflows/createDemo");
+      const result = await renderDemoForRun(resolveRunOutputUri(item) ?? vscode.window.activeTextEditor?.document.uri, context.globalStorageUri.fsPath);
+      await runsProvider.refresh();
+      return result;
+    }),
+    vscode.commands.registerCommand("cmsisDev.openDemoVideo", async (item?: unknown) => {
+      const { openDemoVideoForRun } = await import("./workflows/createDemo");
+      await openDemoVideoForRun(resolveRunOutputUri(item));
+    }),
     vscode.commands.registerCommand("cmsisDev.commitChangesForActiveOutput", async (item?: unknown) => {
       const targetUri = resolveRunOutputUri(item);
-      await (targetUri ? commitChangesForOutputUri(targetUri) : commitChangesForActiveOutput());
+      await (targetUri
+        ? commitChangesForOutputUri(targetUri)
+        : commitChangesForActiveOutput());
     })
   );
 
-  await provider.refresh();
-  await workflowsProvider.refresh();
   await pruneSavedRuns();
-  await runsProvider.refresh();
-  await refreshWorkflowDiagnostics(workflowDiagnostics);
+  await watchCatalog();
   for (const document of vscode.workspace.textDocuments) {
     await validateWorkflowTextDocument(document, workflowDiagnostics);
   }
   await updateActiveOutputContexts(vscode.window.activeTextEditor, runsProvider, runsTreeView);
-  void startMcpServer(context, () => disposed);
+}
+
+function getSourceControlRoot(sourceControl?: vscode.SourceControl): string | undefined {
+  const root = sourceControl?.rootUri;
+  return root?.scheme === "file" ? root.fsPath : undefined;
 }
 
 function resolveRunDeletionTargets(
@@ -512,6 +581,10 @@ function toFileUri(value: unknown): vscode.Uri | undefined {
   }
 
   if (typeof value === "string" && value.trim().length > 0) {
+    if (/^file:/i.test(value)) {
+      const uri = vscode.Uri.parse(value);
+      return uri.scheme.toLowerCase() === "file" ? uri : undefined;
+    }
     return vscode.Uri.file(value);
   }
 
@@ -535,12 +608,6 @@ function toFileUri(value: unknown): vscode.Uri | undefined {
   return undefined;
 }
 
-export function deactivate(): void {
-  if (mcpProcess && !mcpProcess.killed) {
-    mcpProcess.kill();
-  }
-}
-
 async function chooseWorkflow(provider: ActionsProvider): Promise<WorkflowDefinition | undefined> {
   await provider.refresh();
   const workflows = provider.getWorkflows();
@@ -552,6 +619,7 @@ async function chooseWorkflow(provider: ActionsProvider): Promise<WorkflowDefini
   const pick = await vscode.window.showQuickPick(
     workflows.map((workflow) => ({
       label: workflow.title,
+      iconPath: getActionThemeIcon(workflow.id),
       description: workflow.id,
       detail: workflow.description,
       workflow
@@ -678,90 +746,17 @@ async function configureIntegrations(
   await manageGitHubToken();
 }
 
-async function startMcpServer(context: vscode.ExtensionContext, isDisposed: () => boolean): Promise<void> {
-  const serverScript = path.join(context.extensionPath, "out", "mcp", "server.js");
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  const workspaceWorkflowConfigUri = await resolveWorkspaceWorkflowConfigUri();
-  const runsDirUri = await resolveWorkflowRunsDirUri();
-
-  if (isDisposed()) {
-    return;
+function createWorkflowWatcher(configuredPath: string): vscode.FileSystemWatcher {
+  const singleFile = /\.ya?ml$/i.test(configuredPath);
+  if (path.isAbsolute(configuredPath)) {
+    const directory = singleFile ? path.dirname(configuredPath) : configuredPath;
+    const pattern = singleFile ? path.basename(configuredPath) : "*.{yml,yaml}";
+    return vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(directory, pattern));
   }
-
-  mcpProcess = cp.spawn(process.execPath, [serverScript], {
-    cwd: workspaceFolder?.uri.fsPath ?? context.extensionPath,
-    env: {
-      ...mcpProcessEnvironment(),
-      CMSIS_DEV_EXTENSION_PATH: context.extensionPath,
-      CMSIS_DEV_WORKSPACE_WORKFLOW_CONFIG:
-        workspaceWorkflowConfigUri?.scheme === "file" ? workspaceWorkflowConfigUri.fsPath : "",
-      CMSIS_DEV_WORKFLOW_RUNS_DIR: runsDirUri?.scheme === "file" ? runsDirUri.fsPath : ""
-    },
-    stdio: "pipe",
-    windowsHide: true
-  });
-
-  if (isDisposed()) {
-    if (!mcpProcess.killed) {
-      mcpProcess.kill();
-    }
-    return;
-  }
-
-  mcpProcess.on("error", (error) => {
-    vscode.window.showWarningMessage(`CMSIS-Dev MCP server failed to start: ${error.message}`);
-  });
-
-  mcpProcess.stderr?.on("data", (chunk) => {
-    const message = chunk.toString().trim();
-    if (message.length > 0) {
-      console.error(message.startsWith("[CMSIS-Dev MCP]") ? message : `[CMSIS-Dev MCP] ${message}`);
-    }
-  });
-
-  context.subscriptions.push({
-    dispose: () => {
-      if (mcpProcess && !mcpProcess.killed) {
-        mcpProcess.kill();
-      }
-    }
-  });
-}
-
-function mcpProcessEnvironment(): Record<string, string | undefined> {
-  const { NODE_OPTIONS, ...environment } = process.env;
-  return {
-    ...environment,
-    ELECTRON_RUN_AS_NODE: "1"
-  };
-}
-
-async function createRunsWatcher(runsProvider: RunsProvider): Promise<vscode.FileSystemWatcher | undefined> {
-  const runsDirUri = await resolveWorkflowRunsDirUri();
-  if (!runsDirUri || runsDirUri.scheme !== "file") {
-    return undefined;
-  }
-
-  const pattern = new vscode.RelativePattern(path.dirname(runsDirUri.fsPath), `${path.basename(runsDirUri.fsPath)}/**/*.md`);
-  const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-
-  watcher.onDidCreate(() => void runsProvider.refresh());
-  watcher.onDidChange(() => void runsProvider.refresh());
-  watcher.onDidDelete(() => void runsProvider.refresh());
-
-  return watcher;
-}
-
-function createWorkflowWatchers(configuredWorkflowPath: string): vscode.FileSystemWatcher[] {
-  const normalizedConfiguredPath = configuredWorkflowPath.replace(/\\/g, "/");
-  const patterns =
-    normalizedConfiguredPath === DEFAULT_WORKFLOW_CONFIG_PATH
-      ? ["**/.cmsis-dev/workflows/*.yml", "**/.cmsis-dev/workflows/*.yaml"]
-      : normalizedConfiguredPath.endsWith(".yml") || normalizedConfiguredPath.endsWith(".yaml")
-        ? [`**/${normalizedConfiguredPath}`]
-        : [`**/${normalizedConfiguredPath}/*.yml`, `**/${normalizedConfiguredPath}/*.yaml`];
-
-  return Array.from(new Set(patterns)).map((pattern) => vscode.workspace.createFileSystemWatcher(pattern));
+  const relative = configuredPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  return vscode.workspace.createFileSystemWatcher(
+    singleFile ? "**/" + relative : "**/" + relative + "/*.{yml,yaml}"
+  );
 }
 
 async function updateActiveOutputContexts(
@@ -774,12 +769,20 @@ async function updateActiveOutputContexts(
     vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canOpenReasoning", followUpState.canOpenReasoning),
     vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canOpenPr", followUpState.canOpenPr),
     vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canOpenIssue", followUpState.canOpenIssue),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canOpenWorkflowRun", followUpState.canOpenWorkflowRun),
     vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canPostComment", followUpState.canPostComment),
     vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canSubmitPr", followUpState.canSubmitPr),
-    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canCommitChanges", followUpState.canCommitChanges)
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canCommitChanges", followUpState.canCommitChanges),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canExecute", followUpState.canExecuteInChat),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canPlanNextSteps", followUpState.canPlanNextSteps),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canStartWork", followUpState.canStartWork),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canCreatePr", followUpState.canCreatePr),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canReviewCommit", followUpState.canReviewCommit),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canRenderDemoVideo", followUpState.canRenderDemoVideo),
+    vscode.commands.executeCommand("setContext", "cmsisDev.activeOutput.canOpenDemoStoryboard", followUpState.canOpenDemoStoryboard)
   ]);
 
-  if (!editor || !runsProvider || !runsTreeView) {
+  if (!editor || !runsProvider || !runsTreeView?.visible) {
     return;
   }
 

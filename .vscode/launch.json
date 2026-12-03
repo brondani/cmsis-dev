@@ -12,6 +12,18 @@
         "${workspaceFolder}/out/**/*.js"
       ],
       "preLaunchTask": "npm: build:dev"
+    },
+    {
+      "name": "Test CMSIS-Dev Actions",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}",
+        "--extensionTestsPath=${workspaceFolder}/test/integration/actionsHost.cjs",
+        "${workspaceFolder}/test/integration"
+      ],
+      "env": { "GITHUB_TOKEN": "", "OPENAI_API_KEY": "" },
+      "preLaunchTask": "npm: build:dev"
     }
   ]
 }

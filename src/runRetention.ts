@@ -12,6 +12,10 @@ export function finishRunWrite(outputPath: string): void {
   pendingOutputs.delete(outputPath);
 }
 
+export function isRunWritePending(outputPath: string): boolean {
+  return pendingOutputs.has(outputPath);
+}
+
 export async function pruneSavedRuns(): Promise<void> {
   const runsDirUri = await resolveWorkflowRunsDirUri();
   if (!runsDirUri || runsDirUri.scheme !== "file") {

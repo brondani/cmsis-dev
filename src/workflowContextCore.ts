@@ -38,9 +38,9 @@ export function buildPullRequestContextValues(
   repo: string,
   pr: PullRequestSummary,
   files: readonly PullRequestFile[],
-  options: { rootPath?: string; workspaceFolderName?: string } = {}
+  options: { rootPath?: string; workspaceFolderName?: string; diffLimit?: number } = {}
 ): Record<string, string> {
-  const fileSections = formatPullRequestFileSections(files);
+  const fileSections = formatPullRequestFileSections(files, options.diffLimit);
   const values: Record<string, string> = {
     [inputId]: `${owner}/${repo}#${pr.number}`,
     [`${inputId}_owner`]: owner,
@@ -210,13 +210,45 @@ export function buildWorkflowRunContextValues(
   return values;
 }
 
-export function formatPullRequestFileSections(files: readonly PullRequestFile[]): string {
-  return files
-    .map((file) => {
-      const patch = (file.patch ?? "(No textual diff available)").slice(0, 4000);
-      return `File: ${file.filename}\nStatus: ${file.status}, +${file.additions} -${file.deletions}\nPatch:\n${patch}`;
-    })
-    .join("\n\n---\n\n");
+export const DIFF_SEPARATOR = "\n\n---\n\n";
+export const REVIEW_DIFF_LIMIT = 80_000;
+
+export function boundReviewLines(text: string, limit: number, notice: string): string {
+  if (text.length <= limit) return text;
+  const end = Math.max(0, limit - notice.length - 1);
+  const newline = text.lastIndexOf("\n", end);
+  return newline > 0 ? text.slice(0, newline) + "\n" + notice : notice.slice(0, limit);
+}
+
+export function joinDiffSections(sections: string[], limit: number): string {
+  return joinReviewSections(sections, DIFF_SEPARATOR, limit, label => `[Diff truncated at ${label}; subsequent patch text omitted.]`);
+}
+
+export function joinReviewSections(sections: string[], separator: string, limit: number, notice: (label: string) => string): string {
+  const text = sections.join(separator);
+  if (text.length <= limit) return text;
+  const labels = sections.map(section => section.split("\n", 1)[0].slice(0, 240));
+  const reserve = labels.reduce((n, label) => Math.max(n, notice(label).length), 0);
+  const cut = text.lastIndexOf("\n", Math.max(0, limit - reserve - 1));
+  let offset = 0;
+  for (const [i, section] of sections.entries()) {
+    if (cut < offset + section.length) {
+      return ((cut > 0 ? text.slice(0, cut) + "\n" : "") + notice(labels[i])).slice(0, limit);
+    }
+    offset += section.length + separator.length;
+  }
+  return text;
+}
+
+export function formatPullRequestFileSections(files: readonly PullRequestFile[], limit = Infinity): string {
+  const patchLimit = Number.isFinite(limit) && files.length
+    ? Math.max(4_000, Math.min(12_000, Math.floor(limit / files.length)))
+    : 4_000;
+  const sections = files.map((file) => {
+    const patch = boundReviewLines(file.patch || "(No textual diff available)", patchLimit, `[Patch truncated for ${file.filename}.]`);
+    return `File: ${file.filename}\nStatus: ${file.status}, +${file.additions} -${file.deletions}\nPatch:\n${patch}`;
+  });
+  return joinDiffSections(sections, limit);
 }
 
 export function formatIssueComments(comments: readonly IssueComment[]): string {
@@ -263,7 +295,9 @@ export function tailText(value: string, maxLength: number): string {
     return normalized;
   }
 
-  return `[Truncated to last ${maxLength} characters]\n${normalized.slice(-maxLength)}`;
+  const notice = "[Earlier log output truncated]\n";
+  const remaining = maxLength - notice.length;
+  return remaining > 0 ? notice + normalized.slice(-remaining) : notice.slice(0, maxLength);
 }
 
 export function truncateForPrompt(value: string, maxLength: number): string {

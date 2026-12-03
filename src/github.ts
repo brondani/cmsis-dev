@@ -1,3 +1,5 @@
+import { parseRepoFromRemote } from "./githubCore";
+import { repositoryKey } from "./repositoryOperation";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -11,6 +13,7 @@ export {
   WorkflowRunSummary,
   createPullRequest,
   createPullRequestReview,
+  getComparisonFiles,
   getIssue,
   getIssueComments,
   getIssueReferences,
@@ -22,6 +25,11 @@ export {
   listFailedWorkflowRuns,
   listOpenIssues,
   listOpenPullRequests,
+  listRecentlyClosedPullRequests,
+  listPullRequestClosingIssues,
+  listLinuxVsixArtifactsForCommit,
+  parseRepoFromRemote,
+  parseWorkflowRunUrl,
   postPullRequestComment
 } from "./githubCore";
 
@@ -103,7 +111,7 @@ export async function resolveGitReposFromWorkspace(): Promise<WorkspaceGitRepoIn
 
   const unique = new Map<string, WorkspaceGitRepoInfo>();
   for (const repo of discovered) {
-    const key = normalizeRepoRootKey(repo.rootPath);
+    const key = repositoryKey(repo.rootPath);
     if (!unique.has(key)) {
       unique.set(key, repo);
     }
@@ -136,37 +144,3 @@ async function normalizeRepoRootPath(rootPath: string): Promise<string> {
     return normalized;
   }
 }
-
-function normalizeRepoRootKey(rootPath: string): string {
-  return path.normalize(rootPath).replace(/[\\/]+/g, path.sep).toLowerCase();
-}
-
-export function parseRepoFromRemote(remoteUrl: string): RepoInfo | undefined {
-  const cleaned = remoteUrl.replace(/\.git$/, "");
-
-  const httpsMatch = cleaned.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
-  if (httpsMatch) {
-    return { owner: httpsMatch[1], repo: httpsMatch[2] };
-  }
-
-  const sshMatch = cleaned.match(/^git@github\.com:([^/]+)\/([^/]+)$/i);
-  if (sshMatch) {
-    return { owner: sshMatch[1], repo: sshMatch[2] };
-  }
-
-  return undefined;
-}
-
-export function parseWorkflowRunUrl(url: string): { owner: string; repo: string; runId: number } | undefined {
-  const match = url.trim().match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:\/.*)?$/i);
-  if (!match) {
-    return undefined;
-  }
-
-  return {
-    owner: match[1],
-    repo: match[2],
-    runId: Number.parseInt(match[3], 10)
-  };
-}
-

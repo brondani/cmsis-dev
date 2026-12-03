@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { ARM_PROXY_BASE_URL, providerConnectionError, providerHttpError } from "./providerConnection";
 import {
   getConfiguredReasoningEffort,
   readReasoningEffortFromModelOptions
@@ -21,7 +22,6 @@ import {
 export const CMSIS_DEV_LANGUAGE_MODEL_VENDOR = "cmsis-dev-openai-proxy";
 export const CMSIS_DEV_LANGUAGE_MODEL_PROVIDER_MANAGEMENT_COMMAND = "cmsisDev.configureIntegrations";
 
-const DEFAULT_PROXY_BASE_URL = "https://openai-api-proxy.geo.arm.com/api/providers/openai/v1";
 const DEFAULT_MAX_INPUT_TOKENS = 128000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
 const DEFAULT_MAX_DIAGNOSTICS_REQUESTS = 50;
@@ -776,7 +776,7 @@ async function openLanguageModelValidationReport(state: StoredModelAccessState):
 
 export function getConfiguredLanguageModelProviderBaseUrl(): string {
   const value = vscode.workspace.getConfiguration("cmsisDev").get<string>("languageModelProvider.baseUrl", "").trim();
-  return (value.length > 0 ? value : DEFAULT_PROXY_BASE_URL).replace(/\/+$/, "");
+  return (value.length > 0 ? value : ARM_PROXY_BASE_URL).replace(/\/+$/, "");
 }
 
 function getConfiguredDefaultMaxInputTokens(): number {
@@ -898,12 +898,13 @@ async function fetchJson<T>(url: string, init: RequestInit, token?: vscode.Cance
     const response = await fetch(url, {
       ...init,
       signal: controller.signal
+    }).catch((error) => {
+      throw providerConnectionError(url, error);
     });
 
     const payload = (await response.json().catch(() => undefined)) as T | undefined;
     if (!response.ok) {
-      const message = readErrorMessage(payload) || response.statusText || `HTTP ${response.status}`;
-      throw new Error(message);
+      throw providerHttpError(url, response.status, readErrorMessage(payload) || response.statusText);
     }
 
     if (payload === undefined) {
@@ -1082,7 +1083,8 @@ function reportResponsesOutput(
         continue;
       }
 
-      progress.report(new vscode.LanguageModelToolCallPart(callId, name, parseJsonObject(item.arguments) ?? {}));
+      const input = parseJsonObject(item.arguments) ?? {};
+      progress.report(new vscode.LanguageModelToolCallPart(callId, name, input));
       continue;
     }
   }

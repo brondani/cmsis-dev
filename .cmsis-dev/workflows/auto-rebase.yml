@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../workflow.schema.json
+id: auto-rebase
+title: Auto Rebase
+description: Rebase onto the remote's current default branch, restore local edits, and get help with conflicts.
+type: auto-rebase
+inputs:
+  - id: rootPath
+    label: Workspace repository path (optional)
+    type: text
+  - id: remote
+    label: Configured Git remote (optional)
+    type: text
+# Executed by the guarded native handler, not a free-form prompt.

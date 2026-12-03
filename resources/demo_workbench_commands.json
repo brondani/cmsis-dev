@@ -1,0 +1,8 @@
+{
+  "workbench.action.quickOpen": {"title": "Open the workspace file picker", "shortcut": "ctrl+p"},
+  "workbench.action.showCommands": {"title": "Open the Command Palette", "shortcut": "ctrl+shift+p"},
+  "workbench.action.findInFiles": {"title": "Open workspace search", "shortcut": "ctrl+shift+f"},
+  "workbench.view.explorer": {"title": "Focus the Explorer", "shortcut": "ctrl+shift+e"},
+  "actions.find": {"title": "Open Find in the current editor", "shortcut": "ctrl+f"},
+  "editor.action.goToDeclaration": {"title": "Go to a definition in the current editor", "shortcut": "F12"}
+}

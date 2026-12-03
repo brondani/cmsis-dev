@@ -1,8 +1,10 @@
+import { isSensitiveRepositoryPath, omittedSensitiveContent } from "./reviewPaths";
 import * as https from "node:https";
 import { IssueComment, IssueSummary, PullRequestFile, PullRequestSummary } from "./types";
 
 export interface GitHubRequestOptions {
   token?: string;
+  signal?: AbortSignal;
 }
 
 export interface CreatedPullRequest {
@@ -55,22 +57,92 @@ export interface CreatedPullRequestReview {
   id?: number;
 }
 
+export function parseRepoFromRemote(remoteUrl: string): { owner: string; repo: string } | undefined {
+  const remote = remoteUrl.trim();
+  const url = URL.parse(remote.replace(/^git@github\.com:/i, "ssh://git@github.com/"));
+  if (!url || !["https:", "ssh:"].includes(url.protocol) || url.hostname.toLowerCase() !== "github.com") return undefined;
+  const match = /^\/([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+)\/?$/i.exec(url.pathname);
+  const repo = match?.[2].replace(/\.git$/i, "");
+  return match && repo && repo !== "." && repo !== ".." ? { owner: match[1], repo } : undefined;
+}
+
+export function parseWorkflowRunUrl(url: string): { owner: string; repo: string; runId: number } | undefined {
+  const match = url.trim().match(/^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9_.-]+)\/actions\/runs\/([1-9]\d*)(?:[/?#].*)?$/i);
+  if (!match || match[2] === "." || match[2] === "..") {
+    return undefined;
+  }
+
+  const runId = Number.parseInt(match[3], 10);
+  if (!Number.isSafeInteger(runId)) {
+    return undefined;
+  }
+
+  return {
+    owner: match[1],
+    repo: match[2],
+    runId
+  };
+}
+
+export function parseQualifiedRepoNumber(value: string): { owner: string; repo: string; number: number } | undefined {
+  const match = value.trim().match(/^([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/);
+  return parseMatchedRepoNumber(match);
+}
+
+export function parseQualifiedPrReference(value: string): { owner: string; repo: string; number: number } | undefined {
+  const match = value.trim().match(/^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#].*)?$/i);
+  return parseMatchedRepoNumber(match) ?? parseQualifiedRepoNumber(value);
+}
+
+function parseMatchedRepoNumber(match: RegExpMatchArray | null): { owner: string; repo: string; number: number } | undefined {
+  if (!match || match[2] === "." || match[2] === "..") return undefined;
+  const number = Number(match[3]);
+  return Number.isSafeInteger(number) ? { owner: match[1], repo: match[2], number } : undefined;
+}
+
 export async function listOpenPullRequests(
   owner: string,
   repo: string,
   options: GitHubRequestOptions = {}
 ): Promise<PullRequestSummary[]> {
   const url = `https://api.github.com/repos/${owner}/${repo}/pulls?state=open&per_page=30`;
-  const payload = await getJson<unknown[]>(url, options.token);
-  return payload.map((pr: any) => ({
+  const payload = await getJson<unknown[]>(url, options.token, options.signal);
+  return payload.map(pullRequestSummary);
+}
+
+export async function listRecentlyClosedPullRequests(
+  owner: string, repo: string, options: GitHubRequestOptions = {}
+): Promise<PullRequestSummary[]> {
+  const url = `https://api.github.com/repos/${owner}/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30`;
+  const recent: Array<{ closed_at?: string | null }> = [];
+  // The API orders by update time. An older update cannot hide a newer closure.
+  for (let page = 1; ; page++) {
+    const batch = await getJson<Array<{ closed_at?: string | null; updated_at?: string }>>(
+      `${url}&page=${page}`, options.token, options.signal);
+    recent.push(...batch.filter((pull) => pull.closed_at));
+    recent.sort((left, right) => (right.closed_at ?? "").localeCompare(left.closed_at ?? ""));
+    recent.splice(10);
+    const cutoff = recent.at(9)?.closed_at;
+    const oldestUpdate = batch.at(-1)?.updated_at;
+    if (batch.length < 30 || (cutoff && oldestUpdate && oldestUpdate < cutoff)) break;
+  }
+  return recent.map(pullRequestSummary);
+}
+
+function pullRequestSummary(pr: any): PullRequestSummary {
+  return {
     number: pr.number,
     title: pr.title,
     htmlUrl: pr.html_url,
     author: pr.user?.login ?? "unknown",
     baseRef: pr.base?.ref ?? "",
     headRef: pr.head?.ref ?? "",
+    baseSha: pr.base?.sha,
+    headSha: pr.head?.sha,
+    headOwner: pr.head?.repo?.owner?.login,
+    headRepo: pr.head?.repo?.name,
     body: pr.body ?? ""
-  }));
+  };
 }
 
 export async function listOpenIssues(
@@ -79,7 +151,7 @@ export async function listOpenIssues(
   options: GitHubRequestOptions = {}
 ): Promise<IssueSummary[]> {
   const url = `https://api.github.com/repos/${owner}/${repo}/issues?state=open&per_page=30`;
-  const payload = await getJson<any[]>(url, options.token);
+  const payload = await getJson<any[]>(url, options.token, options.signal);
   return payload.filter((issue) => !issue.pull_request).map(mapIssueSummary);
 }
 
@@ -89,7 +161,7 @@ export async function listFailedWorkflowRuns(
   options: GitHubRequestOptions = {}
 ): Promise<WorkflowRunSummary[]> {
   const url = `https://api.github.com/repos/${owner}/${repo}/actions/runs?status=completed&per_page=100`;
-  const payload = await getJson<any>(url, options.token);
+  const payload = await getJson<any>(url, options.token, options.signal);
   const runs = Array.isArray(payload?.workflow_runs) ? payload.workflow_runs : [];
 
   return runs
@@ -97,23 +169,90 @@ export async function listFailedWorkflowRuns(
     .map(mapWorkflowRunSummary);
 }
 
+interface ActionsArtifact {
+  id: number;
+  name: string;
+  expired: boolean;
+  created_at?: string;
+  digest?: string | null;
+}
+
+function artifactTarget(name: string): "linux" | "other" | "unknown" {
+  const words = name.toLowerCase().split(/[^a-z0-9]+/);
+  if (words.some((word) => /^(?:win(?:32|64|dows\d*)?|mac(?:os\d*)?|darwin|osx|freebsd|arm\d+|armv\d+[a-z]*|armhf|armel|aarch64|ia32|i[3-6]86)$/.test(word))
+    || /(?:^|[^a-z0-9])(?:x86(?![_-]64)|(?:linux|ubuntu)[_. -]arm)(?:$|[^a-z0-9])/i.test(name)) return "other";
+  return words.some((word) => /^(?:linux(?:64)?|ubuntu\d*|debian\d*|fedora\d*|centos\d*|rhel\d*)$/.test(word)) ? "linux" : "unknown";
+}
+
+export async function listLinuxVsixArtifactsForCommit(owner: string, repo: string, head: string, { token, signal }: GitHubRequestOptions) {
+  const base = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs`;
+  const { workflow_runs: runs } = await getJson<{ workflow_runs: Array<{ id: number; name: string; head_sha: string }> }>(
+    `${base}?head_sha=${encodeURIComponent(head)}&per_page=20`, token, signal
+  );
+  const results = await Promise.all(runs.filter((run) => run.head_sha === head).map(async (run) => {
+    const url = `${base}/${run.id}`;
+    const { artifacts } = await getJson<{ artifacts: ActionsArtifact[] }>(`${url}/artifacts?per_page=100`, token, signal)
+      .catch(() => ({ artifacts: [] }));
+    const packages = artifacts.filter(({ name, expired }) => !expired
+      && /(?:^|[^a-z0-9])vsix(?:$|[^a-z0-9])/i.test(name)
+      && !/(?:^|[^a-z0-9])(?:checksums?|sha256(?:sums?)?|sboms?|logs?|test[-_. ]reports?)(?:$|[^a-z0-9])/i.test(name))
+      .map((artifact) => ({ artifact, target: artifactTarget(artifact.name) }));
+    let linuxOnly = false;
+    if (artifactTarget(run.name) !== "other" && packages.some(({ target }) => target === "unknown")) {
+      // The artifact API does not associate an artifact with a job. Accept an
+      // unlabelled VSIX only when all jobs that could have uploaded it are Linux.
+      const { total_count: total, jobs } = await getJson<{
+        total_count: number;
+        jobs: Array<{ name: string; labels?: string[]; conclusion?: string | null }>;
+      }>(`${url}/jobs?filter=all&per_page=100`, token, signal).catch(() => ({ total_count: 0, jobs: [] }));
+      const ran = jobs.filter((job) => job.conclusion !== "skipped");
+      linuxOnly = jobs.length === total && ran.length > 0
+        && ran.every((job) => artifactTarget([job.name, ...(job.labels ?? [])].join(" ")) === "linux");
+    }
+    return packages.filter(({ target }) => target === "linux" || (target === "unknown" && linuxOnly))
+      .map(({ artifact }) => ({ ...artifact, workflow: run.name, runId: run.id }));
+  }));
+  const seenNames = new Set<string>();
+  const seenDigests = new Set<string>();
+  return results.flat().sort((left, right) =>
+    (right.created_at ?? "").localeCompare(left.created_at ?? "") || right.id - left.id
+  ).flatMap((artifact) => {
+    const name = artifact.name.trim().toLowerCase();
+    const digest = artifact.digest?.toLowerCase();
+    if (seenNames.has(name)) return [];
+    seenNames.add(name);
+    if (digest && seenDigests.has(digest)) return [];
+    if (digest) seenDigests.add(digest);
+    return [{
+      name: artifact.name,
+      workflow: artifact.workflow,
+      url: `https://github.com/${owner}/${repo}/actions/runs/${artifact.runId}/artifacts/${artifact.id}`
+    }];
+  });
+}
+
+export async function listPullRequestClosingIssues(owner: string, repo: string, number: number, { token, signal }: GitHubRequestOptions) {
+  if (!token) return [];
+  const result = await postJson<{
+    data?: { repository?: { pullRequest?: { closingIssuesReferences?: { nodes?: Array<{ url: string }> } } } };
+    errors?: unknown[];
+  }>("https://api.github.com/graphql", {
+    query: "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { closingIssuesReferences(first: 50) { nodes { url } } } } }",
+    variables: { owner, repo, number }
+  }, token, signal);
+  const issues = result.data?.repository?.pullRequest?.closingIssuesReferences?.nodes;
+  if (!issues && result.errors?.length) throw new Error("GitHub could not load linked issues for the pull request.");
+  return issues?.map(({ url }) => url) ?? [];
+}
+
 export async function getPullRequest(owner: string, repo: string, number: number, options: GitHubRequestOptions = {}): Promise<PullRequestSummary> {
   const url = `https://api.github.com/repos/${owner}/${repo}/pulls/${number}`;
-  const pr: any = await getJson(url, options.token);
-  return {
-    number: pr.number,
-    title: pr.title,
-    htmlUrl: pr.html_url,
-    author: pr.user?.login ?? "unknown",
-    baseRef: pr.base?.ref ?? "",
-    headRef: pr.head?.ref ?? "",
-    body: pr.body ?? ""
-  };
+  return pullRequestSummary(await getJson(url, options.token, options.signal));
 }
 
 export async function getIssue(owner: string, repo: string, number: number, options: GitHubRequestOptions = {}): Promise<IssueSummary> {
   const url = `https://api.github.com/repos/${owner}/${repo}/issues/${number}`;
-  const issue: any = await getJson(url, options.token);
+  const issue: any = await getJson(url, options.token, options.signal);
   if (issue.pull_request) {
     throw new Error(`GitHub issue request resolved to a pull request for ${owner}/${repo}#${number}.`);
   }
@@ -121,22 +260,36 @@ export async function getIssue(owner: string, repo: string, number: number, opti
   return mapIssueSummary(issue);
 }
 
+function reviewFile(file: PullRequestFile & { previous_filename?: string }): PullRequestFile {
+  const { filename, status, additions, deletions, changes, patch } = file;
+  const sensitive = isSensitiveRepositoryPath(filename) || (file.previous_filename && isSensitiveRepositoryPath(file.previous_filename));
+  return { filename, status, additions, deletions, changes, patch: sensitive ? omittedSensitiveContent : patch };
+}
+
 export async function getPullRequestFiles(
   owner: string,
   repo: string,
   number: number,
-  options: GitHubRequestOptions = {}
+  options: GitHubRequestOptions & { allPages?: boolean } = {}
 ): Promise<PullRequestFile[]> {
   const url = `https://api.github.com/repos/${owner}/${repo}/pulls/${number}/files?per_page=100`;
-  const files = await getJson<unknown[]>(url, options.token);
-  return files.map((file: any) => ({
-    filename: file.filename,
-    status: file.status,
-    additions: file.additions,
-    deletions: file.deletions,
-    changes: file.changes,
-    patch: file.patch
-  }));
+  const files = await getJson<PullRequestFile[]>(url, options.token, options.signal);
+  if (options.allPages && files.length === 100) {
+    for (let page = 2; page <= 30; page++) {
+      const batch = await getJson<PullRequestFile[]>(`${url}&page=${page}`, options.token, options.signal);
+      files.push(...batch);
+      if (batch.length < 100) break;
+    }
+  }
+  return files.map(reviewFile);
+}
+
+/** The three-dot comparison uses the PR merge base, but neither end can move between requests. */
+export async function getComparisonFiles(owner: string, repo: string, base: string, head: string, options: GitHubRequestOptions): Promise<PullRequestFile[]> {
+  const url = `https://api.github.com/repos/${owner}/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}?per_page=1`;
+  const comparison = await getJson<{ files?: PullRequestFile[] }>(url, options.token, options.signal);
+  if (!Array.isArray(comparison.files)) throw new Error("GitHub did not return files for the selected base/head comparison.");
+  return comparison.files.map(reviewFile);
 }
 
 export async function getIssueComments(
@@ -146,7 +299,7 @@ export async function getIssueComments(
   options: GitHubRequestOptions = {}
 ): Promise<IssueComment[]> {
   const url = `https://api.github.com/repos/${owner}/${repo}/issues/${number}/comments?per_page=100`;
-  const comments = await getJson<any[]>(url, options.token);
+  const comments = await getJson<any[]>(url, options.token, options.signal);
   return comments.map((comment) => ({
     author: comment.user?.login ?? "unknown",
     body: comment.body ?? "",
@@ -166,7 +319,7 @@ export async function getIssueReferences(
 
   try {
     const timelineUrl = `https://api.github.com/repos/${owner}/${repo}/issues/${number}/timeline?per_page=100`;
-    const timeline = await getJson<any[]>(timelineUrl, options.token);
+    const timeline = await getJson<any[]>(timelineUrl, options.token, options.signal);
 
     for (const event of timeline) {
       const sourceIssue = event.source?.issue;
@@ -181,7 +334,10 @@ export async function getIssueReferences(
         relatedIssues.add(label);
       }
     }
-  } catch {
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw error;
+    }
     // Timeline references are best-effort only.
   }
 
@@ -197,7 +353,7 @@ export async function getWorkflowRun(
   runId: number,
   options: GitHubRequestOptions = {}
 ): Promise<WorkflowRunSummary> {
-  const run: any = await getJson(`https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}`, options.token);
+  const run: any = await getJson(`https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}`, options.token, options.signal);
   return mapWorkflowRunSummary(run);
 }
 
@@ -207,7 +363,7 @@ export async function getWorkflowRunJobs(
   runId: number,
   options: GitHubRequestOptions = {}
 ): Promise<WorkflowRunJobSummary[]> {
-  const payload: any = await getJson(`https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}/jobs?per_page=100`, options.token);
+  const payload: any = await getJson(`https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}/jobs?per_page=100`, options.token, options.signal);
   const jobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
   return jobs.map((job: any) => ({
     id: job.id,
@@ -234,7 +390,7 @@ export async function getWorkflowJobLog(
   options: GitHubRequestOptions = {}
 ): Promise<string> {
   const url = `https://api.github.com/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`;
-  return getTextWithRedirect(url, options.token);
+  return getTextWithRedirect(url, options.token, options.signal);
 }
 
 export async function postPullRequestComment(
@@ -258,6 +414,7 @@ export async function createPullRequestReview(
   number: number,
   payload: {
     body: string;
+    commitId?: string;
     comments?: PullRequestReviewCommentInput[];
     event?: "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
   },
@@ -268,6 +425,7 @@ export async function createPullRequestReview(
     url,
     {
       body: payload.body,
+      commit_id: payload.commitId,
       event: payload.event ?? "COMMENT",
       comments: payload.comments ?? []
     },
@@ -352,9 +510,10 @@ function mapWorkflowRunSummary(run: any): WorkflowRunSummary {
   };
 }
 
-async function getJson<T>(url: string, token?: string): Promise<T> {
+async function getJson<T>(url: string, token?: string, signal?: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers: buildHeaders(token) }, (response) => {
+    const request = https.get(url, { headers: buildHeaders(token), signal }, (response) => {
+      response.on("error", reject);
       let data = "";
       response.on("data", (chunk) => {
         data += chunk;
@@ -377,23 +536,62 @@ async function getJson<T>(url: string, token?: string): Promise<T> {
   });
 }
 
-async function getTextWithRedirect(url: string, token?: string, redirectsRemaining = 5): Promise<string> {
+async function getTextWithRedirect(
+  url: string,
+  token?: string,
+  signal?: AbortSignal,
+  redirectsRemaining = 5,
+  trustedOrigin?: string
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers: buildHeaders(token) }, (response) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      reject(new Error(`Invalid URL for GitHub log request: ${url}`));
+      return;
+    }
+    if (parsedUrl.protocol !== "https:") {
+      reject(new Error(`Unsupported protocol for GitHub log request: ${parsedUrl.protocol}`));
+      return;
+    }
+
+    const initialOrigin = trustedOrigin ?? parsedUrl.origin;
+    const sameOrigin = parsedUrl.origin === initialOrigin;
+    const headers = sameOrigin ? buildHeaders(token) : { "User-Agent": "CMSIS-Dev" };
+
+    const request = https.get(parsedUrl.toString(), { headers, signal }, (response) => {
       const statusCode = response.statusCode ?? 0;
       const location = response.headers.location;
 
       if ([301, 302, 303, 307, 308].includes(statusCode) && location) {
         if (redirectsRemaining <= 0) {
+          response.resume();
           reject(new Error(`GitHub log request exceeded redirect limit for ${url}`));
           return;
         }
 
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, parsedUrl);
+        } catch {
+          response.resume();
+          reject(new Error(`Invalid redirect URL in GitHub log response: ${location}`));
+          return;
+        }
+
         response.resume();
-        void getTextWithRedirect(location, token, redirectsRemaining - 1).then(resolve, reject);
+        void getTextWithRedirect(
+          nextUrl.toString(),
+          nextUrl.origin === initialOrigin ? token : undefined,
+          signal,
+          redirectsRemaining - 1,
+          initialOrigin
+        ).then(resolve, reject);
         return;
       }
 
+      response.on("error", reject);
       let data = "";
       response.setEncoding("utf8");
       response.on("data", (chunk) => {
@@ -413,13 +611,14 @@ async function getTextWithRedirect(url: string, token?: string, redirectsRemaini
   });
 }
 
-async function postJson<T>(url: string, payload: unknown, token?: string): Promise<T> {
+async function postJson<T>(url: string, payload: unknown, token?: string, signal?: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(payload);
     const request = https.request(
       url,
       {
         method: "POST",
+        signal,
         headers: {
           ...buildHeaders(token),
           "Content-Type": "application/json",

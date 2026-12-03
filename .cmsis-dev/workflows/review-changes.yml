@@ -1,35 +1,44 @@
 # yaml-language-server: $schema=../workflow.schema.json
 id: review-changes
 title: Review Changes
-description: Review local repository changes.
+description: Stage related files and review the staged diff against HEAD.
 type: review-changes
 followUps:
   - openReasoning
+  - fixInChat
+  - commitChanges
 inputs:
   - id: localChanges
     label: Repository
     type: git-local-changes-context
     required: true
 promptTemplate: |
-  You are a senior reviewer. Produce a detailed, actionable code review for the tracked local changes in this repository compared to the HEAD of the default branch.
-  Focus on correctness, regressions, edge cases, reliability, security, maintainability, and tests.
-  Use Markdown heading levels consistently. Top-level review sections must use level-2 headings, and any subsections under them must use level-3 headings or lower:
-  ## 1. Findings (ordered by severity: High, Medium, Low)
-  ## 2. Suggested fixes per finding
-  ## 3. Test gaps
-  ## 4. Final summary
-  For every finding include: file path, why it matters, and concrete fix guidance.
-  If no issues are found, say so explicitly and list residual risks.
+  You are a senior reviewer preparing a safe commit-ready change set.
+
+  Relevant staging has already completed. Review only the provided staged diff against HEAD, using the repository evidence to trace callers, interfaces, tests, and failure paths. Later unstaged edits are not part of this review.
+
+  Rules:
+  - Anchor each finding to a staged change. Cite unchanged callers, consumers or tests when they explain its consequence.
+  - Do not report speculative, stylistic, or pre-existing issues outside the provided change set.
+  - Verify assumptions against the supplied repository context. State any important missing evidence.
+  - Recheck prior findings against the reviewed snapshot; use reachable impact to set severity.
+  - For each finding, include impact, concrete scenario, and the smallest practical fix.
+  - Explicitly label each recommendation as "verified" or "requires validation".
+
+  Return sections:
+  ## 1. Findings (High/Medium/Low)
+  ## 2. Scope and intended behavior
+  ## 3. Validation notes and limitations
+  ## 4. Final recommendation
 
   Repository: {{owner}}/{{repo}}
   Repository path: {{repoPath}}
   Workspace folder: {{workspaceFolder}}
   Current branch: {{currentBranch}}
-  Default branch: {{defaultBranch}}
   Changed files count: {{changedFilesCount}}
 
   Changed files:
   {{changedFiles}}
 
-  Detailed diff:
+  File sections:
   {{fileSections}}

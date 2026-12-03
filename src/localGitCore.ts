@@ -1,3 +1,5 @@
+import { isSensitiveRepositoryPath, omittedSensitiveContent } from "./reviewPaths";
+import { parseRepoFromRemote } from "./githubCore";
 import * as cp from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -50,7 +52,8 @@ export async function collectLocalChangesValues(
   }
 
   const currentBranch = (await runGitCommand(selected.rootPath, ["branch", "--show-current"])).trim() || "detached HEAD";
-  let compareRef = options.committedOnly ? `${defaultRef.ref}...HEAD` : defaultRef.ref;
+  const committedHead = options.committedOnly ? (await runGitCommand(selected.rootPath, ["rev-parse", "--verify", "HEAD"])).trim() : undefined;
+  let compareRef = committedHead ? `${defaultRef.ref}...${committedHead}` : defaultRef.ref;
   let changedEntries = await getTrackedDiffEntries(selected.rootPath, compareRef);
   if (!options.committedOnly && changedEntries.length === 0 && (await hasTrackedWorkingTreeChanges(selected.rootPath))) {
     compareRef = "HEAD";
@@ -61,8 +64,9 @@ export async function collectLocalChangesValues(
   }
 
   const fileSections = await formatLocalChangeSections(selected.rootPath, compareRef, changedEntries);
+  const committedTree = committedHead ? (await runGitCommand(selected.rootPath, ["rev-parse", `${committedHead}^{tree}`])).trim() : undefined;
   const latestLocalReview = options.workflowRunsDirPath
-    ? await findLatestLocalReviewSummary(selected.rootPath, options.workflowRunsDirPath, options.isLocalReviewWorkflowId)
+    ? await findLatestLocalReviewSummary(selected.rootPath, currentBranch, committedTree, options.workflowRunsDirPath, options.isLocalReviewWorkflowId)
     : "(No previous local review found)";
   const pullRequestTemplates = await readPullRequestTemplates(selected.rootPath);
   const changedFilesList = changedEntries.map((entry) => entry.displayPath);
@@ -167,12 +171,45 @@ export async function resolveDefaultBranchRef(
   return candidates[0];
 }
 
+export const rebaseMarkers = ["rebase-merge", "rebase-apply"] as const;
+const operationMarkers = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", ...rebaseMarkers, "sequencer", "index.lock"];
+
+export async function pendingGitOperation(root: string, markers: readonly string[] = operationMarkers): Promise<string | undefined> {
+  // These markers live in the per-worktree Git directory, including in linked worktrees.
+  const directory = (await runGitCommand(root, ["rev-parse", "--absolute-git-dir"])).trimEnd();
+  for (const marker of markers) {
+    try {
+      await fs.lstat(path.join(directory, marker));
+      return marker;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return undefined;
+}
+
+export async function assertGitOperationReady(root: string, action: string): Promise<void> {
+  const marker = await pendingGitOperation(root);
+  if (marker) throw new Error(`Finish the current Git operation (${marker}) before using ${action}.`);
+  if ((await runGitCommand(root, ["ls-files", "--unmerged", "-z"])).length) {
+    throw new Error(`Resolve all Git conflicts before using ${action}.`);
+  }
+}
+
+export function redactGitUrls(value: string): string {
+  return value.replace(/\b(?:https?|ssh|git):\/\/[^\s<>"']+/gi, (url) => url
+    .replace(/^(\w+:\/\/)[^/\s]*@/, "$1[redacted]@")
+    .replace(/[?#].*$/, "?[redacted]"));
+}
+
 export async function runGitCommand(
   repoRoot: string,
   args: string[],
   options: {
     input?: string;
     timeoutMs?: number;
+    env?: Record<string, string>;
+    signal?: AbortSignal;
   } = {}
 ): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -184,15 +221,17 @@ export async function runGitCommand(
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024,
         timeout: options.timeoutMs,
+        signal: options.signal,
         env: {
           ...process.env,
+          ...options.env,
           GIT_TERMINAL_PROMPT: "0",
           GCM_INTERACTIVE: "never"
         }
       },
       (error, stdout, stderr) => {
         if (error) {
-          reject(new Error((stderr || error.message).trim() || `git ${args.join(" ")} failed`));
+          reject(new Error(redactGitUrls((stderr || error.message).trim() || `git ${args.join(" ")} failed`)));
           return;
         }
 
@@ -201,6 +240,7 @@ export async function runGitCommand(
     );
 
     if (options.input !== undefined) {
+      child.stdin?.on("error", reject);
       child.stdin?.end(options.input);
     }
   });
@@ -262,49 +302,36 @@ function dedupeBranchRefCandidates(candidates: BranchCandidate[]): BranchCandida
 async function getTrackedDiffEntries(
   repoRoot: string,
   defaultRef: string
-): Promise<Array<{ status: string; displayPath: string; pathSpec: string; pathSpecs?: string[] }>> {
-  const raw = await runGitCommand(repoRoot, ["diff", "--no-ext-diff", "--find-renames", "--name-status", defaultRef]);
-  return raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split("\t");
-      const status = parts[0] ?? "M";
-      if (status.startsWith("R") || status.startsWith("C")) {
-        const fromPath = parts[1] ?? "";
-        const toPath = parts[2] ?? fromPath;
-        return {
-          status,
-          displayPath: `${fromPath} -> ${toPath}`,
-          pathSpec: toPath,
-          pathSpecs: [fromPath, toPath]
-        };
-      }
-
-      return {
-        status,
-        displayPath: parts[1] ?? parts[0],
-        pathSpec: parts[1] ?? parts[0]
-      };
-    });
+): Promise<Array<{ status: string; displayPath: string; pathSpecs: string[] }>> {
+  const raw = await runGitCommand(repoRoot, ["diff", "--no-ext-diff", "--find-renames", "--name-status", "-z", defaultRef, "--"]);
+  const fields = raw.split("\0");
+  const entries = [];
+  for (let i = 0; fields[i];) {
+    const status = fields[i++];
+    const first = fields[i++];
+    const renamed = status.startsWith("R") || status.startsWith("C");
+    const paths = renamed ? [first, fields[i++]] : [first];
+    entries.push({ status, displayPath: paths.join(" -> "), pathSpecs: paths });
+  }
+  return entries;
 }
 
 async function formatLocalChangeSections(
   repoRoot: string,
   defaultRef: string,
-  changedEntries: Array<{ status: string; displayPath: string; pathSpec: string; pathSpecs?: string[] }>
+  changedEntries: Array<{ status: string; displayPath: string; pathSpecs: string[] }>
 ): Promise<string> {
   const trackedSections = await Promise.all(
     changedEntries.map(async (entry) => {
+      if (entry.pathSpecs.some(isSensitiveRepositoryPath)) return `File: ${entry.displayPath}\n${omittedSensitiveContent}`;
       const patchArgs = [
-        "diff",
+        "--literal-pathspecs", "diff",
         "--no-ext-diff",
         "--find-renames",
         "--unified=3",
         defaultRef,
         "--",
-        ...(entry.pathSpecs ?? [entry.pathSpec])
+        ...entry.pathSpecs
       ];
       const patch = (await runGitCommand(repoRoot, patchArgs)).trim();
       const displayPatch = patch.length > 0 ? patch.slice(0, 4000) : "(No textual diff available)";
@@ -354,6 +381,8 @@ async function readPullRequestTemplates(repoRoot: string): Promise<string> {
 
 async function findLatestLocalReviewSummary(
   repoRoot: string,
+  branch: string,
+  committedTree: string | undefined,
   workflowRunsDirPath: string,
   isLocalReviewWorkflowId: (workflowId: string) => boolean = (workflowId) => workflowId === "review-changes"
 ): Promise<string> {
@@ -376,12 +405,17 @@ async function findLatestLocalReviewSummary(
         generatedOutput?: string;
         localChangesContext?: {
           rootPath?: string;
+          currentBranch?: string;
         };
+        reviewedSelection?: { tree?: string };
       };
       if (!metadata.workflowId || !isLocalReviewWorkflowId(metadata.workflowId)) {
         continue;
       }
-      if (metadata.localChangesContext?.rootPath !== repoRoot) {
+      if (metadata.localChangesContext?.rootPath !== repoRoot || metadata.localChangesContext.currentBranch !== branch) {
+        continue;
+      }
+      if (committedTree && metadata.reviewedSelection?.tree !== committedTree) {
         continue;
       }
       if (!metadata.generatedOutput) {
@@ -409,19 +443,4 @@ async function findLatestLocalReviewSummary(
 async function resolveRepoInfoFromGit(repoRoot: string): Promise<LocalGitRepoInfo | undefined> {
   const remoteUrl = (await tryRunGitCommand(repoRoot, ["config", "--get", "remote.origin.url"]))?.trim();
   return remoteUrl ? parseRepoFromRemote(remoteUrl) : undefined;
-}
-
-function parseRepoFromRemote(remoteUrl: string): LocalGitRepoInfo | undefined {
-  const cleaned = remoteUrl.replace(/\.git$/, "");
-  const httpsMatch = cleaned.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
-  if (httpsMatch) {
-    return { owner: httpsMatch[1], repo: httpsMatch[2] };
-  }
-
-  const sshMatch = cleaned.match(/^git@github\.com:([^/]+)\/([^/]+)$/i);
-  if (sshMatch) {
-    return { owner: sshMatch[1], repo: sshMatch[2] };
-  }
-
-  return undefined;
 }

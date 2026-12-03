@@ -6,9 +6,13 @@ const ALLOWED_FOLLOW_UPS = new Set<WorkflowFollowUp>([
   "openReasoning",
   "openPr",
   "openIssue",
+  "openWorkflowRun",
   "postComment",
   "submitPr",
-  "commitChanges"
+  "commitChanges",
+  "openDemoStoryboard",
+  "renderDemoVideo",
+  "fixInChat"
 ]);
 
 export function renderPromptTemplate(template: string, values: Record<string, string>): string {
@@ -33,11 +37,13 @@ export function normalizeWorkflowFollowUps(followUps: readonly WorkflowFollowUp[
   return Array.from(new Set((followUps ?? []).filter((followUp) => ALLOWED_FOLLOW_UPS.has(followUp)))) as WorkflowFollowUp[];
 }
 
-export function resolveWorkflowFollowUps(workflow: Pick<WorkflowDefinition, "followUps">): WorkflowFollowUp[] {
+export function resolveWorkflowFollowUps(
+  workflow: Pick<WorkflowDefinition, "followUps">, fallback: readonly WorkflowFollowUp[] = DEFAULT_OUTPUT_FOLLOW_UPS
+): WorkflowFollowUp[] {
   const configured = normalizeWorkflowFollowUps(workflow.followUps);
   if (configured.length > 0) {
     return configured;
   }
 
-  return [...DEFAULT_OUTPUT_FOLLOW_UPS];
+  return [...fallback];
 }

@@ -1,6 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -10,11 +10,14 @@ import { performance } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as vscode from "vscode";
-import { resolveConfiguredLanguageModel } from "../aiSettings";
+import { ACTIVE_CHAT_LABEL, RequestActionText } from "../actionConversation";
+import { TRANSCRIBE_ACTION_ID, transcribeAudioActionDefinition } from "../actionDefinitions";
 import { getConfiguredLanguageModelProviderBaseUrl } from "../languageModelProvider";
+import { providerConnectionError, providerHttpError } from "../providerConnection";
 import { getLanguageModelProviderApiKey } from "../secrets";
 import { beginRunWrite, finishRunWrite, pruneSavedRuns } from "../runRetention";
-import { resolveWorkflowRunsDirUri } from "../workflowConfig";
+import { loadWorkflowDefinitions, resolveWorkflowRunsDirUri } from "../workflowConfig";
+import { renderPromptTemplate } from "../workflowCore";
 import { formatTranscriptionUsage, TranscriptionUsage } from "./transcriptionUsage";
 import { ensureMediaTools, MediaTools } from "./mediaTools";
 
@@ -49,95 +52,131 @@ interface SpeakerReference {
   dataUrl: string;
 }
 
-export async function runAudioTranscription(storagePath: string): Promise<vscode.Uri | undefined> {
-  const apiKey = await getLanguageModelProviderApiKey();
-  if (!apiKey) {
-    vscode.window.showWarningMessage("Configure the CMSIS-Dev language model provider API key before transcribing audio.");
-    await vscode.commands.executeCommand("cmsisDev.configureIntegrations");
-    return;
+export async function runAudioTranscription(
+  storagePath: string,
+  cancellationToken?: vscode.CancellationToken,
+  options: { workflowTitle?: string; requestText?: RequestActionText } = {}
+): Promise<{ outputFile: vscode.Uri; summary: string } | undefined> {
+  const cancellationSource = new vscode.CancellationTokenSource();
+  const callerCancellation = cancellationToken?.onCancellationRequested(() => cancellationSource.cancel());
+  if (cancellationToken?.isCancellationRequested) {
+    cancellationSource.cancel();
   }
-
-  const audioFile = await selectAudioFile();
-  if (!audioFile) {
-    return;
-  }
-
-  const model = await resolveConfiguredLanguageModel();
-  if (!model) {
-    vscode.window.showWarningMessage("No CMSIS-Dev chat model is available for generating the executive summary.");
-    return;
-  }
-
+  const token = cancellationSource.token;
   try {
-    const mediaTools = await ensureMediaTools(storagePath);
+    throwIfCancelled(token);
+    const workflow = (await loadWorkflowDefinitions()).find((candidate) => candidate.id === TRANSCRIBE_ACTION_ID);
+    throwIfCancelled(token);
+    const promptTemplate = workflow?.promptTemplate;
+    if (!promptTemplate?.trim()) {
+      throw new Error("Missing promptTemplate in workflow 'transcribe-audio'.");
+    }
+    const apiKey = await getLanguageModelProviderApiKey();
+    throwIfCancelled(token);
+    if (!apiKey) {
+      vscode.window.showWarningMessage("Configure the CMSIS-Dev language model provider API key before transcribing audio.");
+      await vscode.commands.executeCommand("cmsisDev.configureIntegrations");
+      return;
+    }
+
+    const audioFile = await selectAudioFile(token);
+    throwIfCancelled(token);
+    if (!audioFile) {
+      return;
+    }
+
+    const requestText = options.requestText;
+    if (!requestText) throw new Error("Run this Action in a tool-enabled chat.");
+
+    const mediaTools = await ensureMediaTools(storagePath, token);
+    throwIfCancelled(token);
     if (!mediaTools) {
       return;
     }
-    const outputFile = await vscode.window.withProgress(
+    const result = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
         title: `Transcribing ${path.basename(audioFile.fsPath)}`,
         cancellable: true
       },
-      async (progress, cancellationToken) => {
-        const transcriptionStartedAt = performance.now();
-        const transcription = await transcribeMedia(
-          audioFile,
-          apiKey,
-          mediaTools,
-          cancellationToken,
-          (message, increment) => progress.report({ message, increment })
-        );
-        const transcriptionProcessingSeconds = (performance.now() - transcriptionStartedAt) / 1000;
-        if (cancellationToken.isCancellationRequested) {
-          return undefined;
-        }
+      async (progress, progressToken) => {
+        const progressCancellation = progressToken.onCancellationRequested(() => cancellationSource.cancel());
+        try {
+          if (progressToken.isCancellationRequested) {
+            cancellationSource.cancel();
+          }
+          throwIfCancelled(token);
+          const transcriptionStartedAt = performance.now();
+          const transcription = await transcribeMedia(
+            audioFile,
+            apiKey,
+            mediaTools,
+            token,
+            (message, increment) => progress.report({ message, increment })
+          );
+          const transcriptionProcessingSeconds = (performance.now() - transcriptionStartedAt) / 1000;
+          throwIfCancelled(token);
 
-        const transcript = formatDiarizedTranscript(transcription);
-        progress.report({ message: "Generating executive summary..." });
-        const summary = await summarizeTranscript(model, transcript, cancellationToken, (message) => {
-          progress.report({ message });
-        });
-        if (cancellationToken.isCancellationRequested) {
-          return undefined;
-        }
+          const transcript = formatDiarizedTranscript(transcription);
+          progress.report({ message: "Generating executive summary..." });
+          const summary = await summarizeTranscript(requestText, transcript, promptTemplate, token, (message) => {
+            progress.report({ message });
+          });
+          throwIfCancelled(token);
 
-        progress.report({ message: "Saving run..." });
-      return saveTranscriptionRun(audioFile, model.name, summary, transcript, transcription, transcriptionProcessingSeconds);
+          progress.report({ message: "Saving run..." });
+          const outputFile = await saveTranscriptionRun(
+            audioFile, summary, transcript, transcription, transcriptionProcessingSeconds, token,
+            options.workflowTitle ?? workflow?.title ?? transcribeAudioActionDefinition.title
+          );
+          return { outputFile, summary };
+        } finally {
+          progressCancellation.dispose();
+        }
       }
     );
 
-    if (!outputFile) {
-      vscode.window.showInformationMessage("Audio transcription canceled.");
-      return;
-    }
-
-    await vscode.commands.executeCommand("cmsisDev.refreshRuns");
-    const document = await vscode.workspace.openTextDocument(outputFile);
-    await vscode.window.showTextDocument(document, { preview: false });
-    vscode.window.showInformationMessage(`Audio transcription saved to ${path.basename(outputFile.fsPath)}.`);
-    return outputFile;
+    void vscode.commands.executeCommand("cmsisDev.refreshRuns");
+    return result;
   } catch (error) {
+    if (error instanceof vscode.CancellationError && token.isCancellationRequested) {
+      vscode.window.showInformationMessage("Audio transcription canceled.");
+      return undefined;
+    }
     const message = error instanceof Error ? error.message : String(error);
     const cause = error instanceof Error ? error.cause : undefined;
     const causeMessage = cause instanceof Error ? cause.message : undefined;
     const errorCode = isRecord(error) && typeof error.code === "string" ? `${error.code}: ` : "";
     const causeCode = isRecord(cause) && typeof cause.code === "string" ? `${cause.code}: ` : "";
     const details = causeMessage
-      ? `${message} (${causeCode}${causeMessage})`
+      ? `${errorCode}${message} (${causeCode}${causeMessage})`
       : `${errorCode}${message}`;
-    vscode.window.showErrorMessage(`Audio transcription failed: ${details}`);
+    if (details !== message) {
+      throw new Error(details, { cause: error });
+    }
+    throw error;
+  } finally {
+    callerCancellation?.dispose();
+    cancellationSource.dispose();
   }
 }
 
-async function selectAudioFile(): Promise<vscode.Uri | undefined> {
+function throwIfCancelled(token: vscode.CancellationToken): void {
+  if (token.isCancellationRequested) {
+    throw new vscode.CancellationError();
+  }
+}
+
+async function selectAudioFile(cancellationToken: vscode.CancellationToken): Promise<vscode.Uri | undefined> {
+  throwIfCancelled(cancellationToken);
   const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
   if (workspaceFolders.length === 0) {
     vscode.window.showWarningMessage("Open a workspace containing audio files before running transcription.");
     return undefined;
   }
 
-  const matches = await vscode.workspace.findFiles("**/*", AUDIO_FILE_EXCLUDE);
+  const matches = await vscode.workspace.findFiles("**/*", AUDIO_FILE_EXCLUDE, undefined, cancellationToken);
+  throwIfCancelled(cancellationToken);
   const files = matches
     .filter((uri) => uri.scheme === "file" && MEDIA_EXTENSIONS.has(path.extname(uri.fsPath).toLowerCase()))
     .map((uri) => {
@@ -156,12 +195,13 @@ async function selectAudioFile(): Promise<vscode.Uri | undefined> {
     return undefined;
   }
 
+  throwIfCancelled(cancellationToken);
   const selected = await vscode.window.showQuickPick(files, {
     title: "Transcribe Audio",
     placeHolder: "Select one audio or video recording from the workspace",
     matchOnDescription: true,
     matchOnDetail: true
-  });
+  }, cancellationToken);
   return selected?.uri;
 }
 
@@ -172,6 +212,7 @@ async function transcribeMedia(
   cancellationToken: vscode.CancellationToken,
   reportProgress: (message: string, increment?: number) => void
 ): Promise<DiarizedTranscription> {
+  throwIfCancelled(cancellationToken);
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "cmsis-dev-transcription-"));
   try {
     const duration = await probeMediaDuration(audioFile.fsPath, mediaTools, cancellationToken);
@@ -363,6 +404,7 @@ function runMediaTool(
   cancellationToken: vscode.CancellationToken,
   captureStdout = false
 ): Promise<Buffer> {
+  throwIfCancelled(cancellationToken);
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const stdout: Buffer[] = [];
@@ -403,7 +445,9 @@ async function transcribeAudioChunk(
   speakerReferences: SpeakerReference[],
   cancellationToken: vscode.CancellationToken
 ): Promise<DiarizedTranscription> {
+  throwIfCancelled(cancellationToken);
   const fileSize = (await fs.stat(audioFile)).size;
+  throwIfCancelled(cancellationToken);
   const boundary = `----cmsisdev-${randomBytes(16).toString("hex")}`;
   const filename = path.basename(audioFile).replace(/["\r\n]/g, "_");
   const fileHeader = Buffer.from(
@@ -438,6 +482,7 @@ async function transcribeAudioChunk(
     }
     yield ending;
   })());
+  throwIfCancelled(cancellationToken);
   const request = transport.request(endpoint, {
     method: "POST",
     headers: {
@@ -463,13 +508,20 @@ async function transcribeAudioChunk(
       responseChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     const responseText = Buffer.concat(responseChunks).toString("utf8");
-    const payload: unknown = JSON.parse(responseText) as unknown;
-    if ((response.statusCode ?? 500) < 200 || (response.statusCode ?? 500) >= 300) {
+    const status = response.statusCode ?? 500;
+    if (status < 200 || status >= 300) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(responseText);
+      } catch {
+        // Gateways can send non-JSON error pages.
+      }
       const apiMessage = isRecord(payload) && isRecord(payload.error) && typeof payload.error.message === "string"
         ? payload.error.message
         : undefined;
-      throw new Error(apiMessage || response.statusMessage || `HTTP ${response.statusCode}`);
+      throw providerHttpError(endpoint, status, apiMessage || response.statusMessage);
     }
+    const payload: unknown = JSON.parse(responseText);
     if (!isRecord(payload)) {
       throw new Error("The transcription provider returned an empty or invalid response.");
     }
@@ -478,7 +530,7 @@ async function transcribeAudioChunk(
     if (cancellationToken.isCancellationRequested) {
       return {};
     }
-    throw error;
+    throw providerConnectionError(endpoint, error);
   } finally {
     cancellation.dispose();
   }
@@ -501,84 +553,37 @@ function formatDiarizedTranscript(transcription: DiarizedTranscription): string 
 }
 
 async function summarizeTranscript(
-  model: vscode.LanguageModelChat,
+  requestText: RequestActionText,
   transcript: string,
+  promptTemplate: string,
   cancellationToken: vscode.CancellationToken,
   reportProgress: (message: string) => void
 ): Promise<string> {
   const chunks = splitTranscript(transcript, SUMMARY_CHUNK_CHARACTERS);
   const chunkSummaries: string[] = [];
-  for (let batchStart = 0; batchStart < chunks.length; batchStart += MAX_PARALLEL_TRANSCRIPTIONS) {
-    if (cancellationToken.isCancellationRequested) {
-      return "";
-    }
-    const batch = chunks.slice(batchStart, batchStart + MAX_PARALLEL_TRANSCRIPTIONS);
-    const results = await Promise.allSettled(batch.map((chunk, offset) => {
-      reportProgress(chunks.length > 1
-        ? `Summarizing transcript ${batchStart + offset + 1}/${chunks.length}...`
-        : "Generating executive summary...");
-      return requestSummary(model, chunk, cancellationToken);
-    }));
-    if (cancellationToken.isCancellationRequested) {
-      return "";
-    }
-    for (const result of results) {
-      if (result.status === "rejected") {
-        throw result.reason;
-      }
-      chunkSummaries.push(result.value);
-    }
+  for (const [index, chunk] of chunks.entries()) {
+    throwIfCancelled(cancellationToken);
+    reportProgress(chunks.length > 1
+      ? `Summarizing transcript ${index + 1}/${chunks.length}...`
+      : "Generating executive summary...");
+    const prompt = renderPromptTemplate(promptTemplate, { transcript: chunk, sectionSummaries: "" });
+    chunkSummaries.push(await requestSummary(requestText, prompt, cancellationToken));
   }
 
-  if (chunkSummaries.length === 1) {
-    return chunkSummaries[0];
-  }
-  if (cancellationToken.isCancellationRequested) {
-    return "";
-  }
-
+  if (chunkSummaries.length === 1) return chunkSummaries[0];
   reportProgress("Combining summary points...");
-  try {
-    return await requestSummary(
-      model,
-      `Combine these chronological section summaries into one concise executive summary. Cover the purpose, key points, decisions, and action items. Do not invent details.\n\n${chunkSummaries.map((item, index) => `Section ${index + 1}:\n${item}`).join("\n\n")}`,
-      cancellationToken
-    );
-  } catch (error) {
-    if (cancellationToken.isCancellationRequested) {
-      return "";
-    }
-    throw error;
-  }
+  return requestSummary(requestText, renderPromptTemplate(promptTemplate, {
+    transcript: "",
+    sectionSummaries: chunkSummaries.map((item, index) => `Section ${index + 1}:\n${item}`).join("\n\n")
+  }), cancellationToken);
 }
 
-async function requestSummary(
-  model: vscode.LanguageModelChat,
-  text: string,
-  cancellationToken: vscode.CancellationToken
-): Promise<string> {
-  const response = await model.sendRequest(
-    [vscode.LanguageModelChatMessage.User(
-      `Summarize this diarized audio transcript section, preserving important points, decisions, and action items. Do not invent details. Return only concise Markdown body text without an Executive Summary heading.\n\n${text}`
-    )],
-    { justification: "CMSIS-Dev is summarizing a user-selected audio transcription." },
-    cancellationToken
-  );
-
-  let summary = "";
-  for await (const part of response.stream) {
-    if (cancellationToken.isCancellationRequested) {
-      return "";
-    }
-    if (part instanceof vscode.LanguageModelTextPart) {
-      summary += part.value;
-    }
-  }
-  const normalized = summary.trim();
-  if (!normalized) {
-    throw new Error("The selected chat model returned an empty executive summary.");
-  }
-  return normalized;
+async function requestSummary(requestText: RequestActionText, prompt: string, token: vscode.CancellationToken): Promise<string> {
+  throwIfCancelled(token);
+  const summary = (await requestText(prompt, token)).trim();
+  throwIfCancelled(token);
+  if (!summary) throw new Error("The current chat returned an empty executive summary.");
+  return summary;
 }
 
 function splitTranscript(transcript: string, maxCharacters: number): string[] {
@@ -611,20 +616,24 @@ function splitTranscript(transcript: string, maxCharacters: number): string[] {
 
 async function saveTranscriptionRun(
   audioFile: vscode.Uri,
-  summaryModel: string,
   summary: string,
   transcript: string,
   transcription: DiarizedTranscription,
-  transcriptionProcessingSeconds: number
+  transcriptionProcessingSeconds: number,
+  cancellationToken: vscode.CancellationToken,
+  workflowTitle: string
 ): Promise<vscode.Uri> {
+  throwIfCancelled(cancellationToken);
   const runsDir = await resolveWorkflowRunsDirUri(true);
+  throwIfCancelled(cancellationToken);
   if (!runsDir || runsDir.scheme !== "file") {
     throw new Error("Could not resolve the workspace runs directory.");
   }
   await fs.mkdir(runsDir.fsPath, { recursive: true });
 
-  const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
-  const outputFile = path.join(runsDir.fsPath, `audio-transcription-${timestamp}.md`);
+  throwIfCancelled(cancellationToken);
+  const timestamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "_").replace(/\.\d{3}/, "");
+  const outputFile = path.join(runsDir.fsPath, `${TRANSCRIBE_ACTION_ID}-${timestamp}-${randomUUID()}.md`);
   const content = [
     `# Audio Transcription: ${path.basename(audioFile.fsPath)}`,
     "",
@@ -646,23 +655,34 @@ async function saveTranscriptionRun(
 
   beginRunWrite(outputFile);
   try {
-    await fs.writeFile(outputFile, content, "utf8");
-    await fs.writeFile(`${outputFile}.meta.json`, `${JSON.stringify({
-      workflowId: "audio-transcription",
-      workflowTitle: "Transcribe Audio",
-      audioFile: path.basename(audioFile.fsPath),
-      transcriptionModel: TRANSCRIPTION_MODEL,
-      recordingDurationSeconds: transcription.recordingDuration,
-      transcriptionProcessingSeconds,
-      transcriptionChunkUsages: transcription.chunkUsages,
-      summaryModel
-    }, null, 2)}\n`, "utf8");
-  } finally {
-    finishRunWrite(outputFile);
+    try {
+      throwIfCancelled(cancellationToken);
+      await fs.writeFile(outputFile, content, { encoding: "utf8", flag: "wx" });
+      throwIfCancelled(cancellationToken);
+      await fs.writeFile(`${outputFile}.meta.json`, `${JSON.stringify({
+        workflowId: TRANSCRIBE_ACTION_ID,
+        workflowTitle,
+        audioFile: path.basename(audioFile.fsPath),
+        transcriptionModel: TRANSCRIPTION_MODEL,
+        recordingDurationSeconds: transcription.recordingDuration,
+        transcriptionProcessingSeconds,
+        transcriptionChunkUsages: transcription.chunkUsages,
+        summaryModel: ACTIVE_CHAT_LABEL
+      }, null, 2)}\n`, "utf8");
+      throwIfCancelled(cancellationToken);
+    } finally {
+      finishRunWrite(outputFile);
+    }
+    await pruneSavedRuns();
+    throwIfCancelled(cancellationToken);
+    return vscode.Uri.file(outputFile);
+  } catch (error) {
+    await Promise.allSettled([
+      fs.rm(outputFile, { force: true }),
+      fs.rm(`${outputFile}.meta.json`, { force: true })
+    ]);
+    throw error;
   }
-
-  await pruneSavedRuns();
-  return vscode.Uri.file(outputFile);
 }
 
 function formatTimestamp(seconds: number | undefined): string {

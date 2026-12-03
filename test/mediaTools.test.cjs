@@ -64,5 +64,43 @@ test('requires approval before installing and reuses available tools', async () 
     assert.equal(installs, 1);
   } finally {
     Module._load = originalLoad;
+    delete require.cache[require.resolve('../out/workflows/mediaTools')];
   }
+});
+
+test('cancelling media discovery stops its subprocess and releases cancellation listeners', async () => {
+  const listeners = new Set();
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; }
+  };
+  class CancellationError extends Error {}
+  let killed = false;
+  let spawned = 0;
+  const modulePath = require.resolve('../out/workflows/mediaTools');
+  const originalLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (parent?.filename === modulePath && request === 'vscode') return { CancellationError };
+    if (parent?.filename === modulePath && request === 'node:child_process') return { spawn: () => {
+      spawned++;
+      const child = new EventEmitter();
+      child.kill = () => { killed = true; child.emit('close', null); };
+      process.nextTick(() => {
+        token.isCancellationRequested = true;
+        for (const listener of [...listeners]) listener();
+      });
+      return child;
+    } };
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  delete require.cache[modulePath];
+  try {
+    const { ensureMediaTools } = require(modulePath);
+    await assert.rejects(ensureMediaTools('storage', token), CancellationError);
+    assert.equal(killed, true);
+    assert.equal(listeners.size, 0);
+    assert.equal(spawned, 1);
+    await assert.rejects(ensureMediaTools('storage', token), CancellationError);
+    assert.equal(spawned, 1, 'pre-cancelled discovery does not spawn');
+  } finally { Module._load = originalLoad; delete require.cache[modulePath]; }
 });

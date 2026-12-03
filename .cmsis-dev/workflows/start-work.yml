@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../workflow.schema.json
+id: start-work
+title: Start Work
+description: Create a local branch for selected issues and explain the work.
+type: start-work
+inputs:
+  - id: issues
+    label: Issue numbers or URLs (optional; otherwise choose interactively)
+    type: text
+  - id: rootPath
+    label: Workspace repository path (optional)
+    type: text
+# Branch operations use the guarded native handler; Explain Issue supplies the explanation template.

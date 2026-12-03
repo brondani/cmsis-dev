@@ -1,7 +1,7 @@
 export interface WorkflowInputDefinition {
   id: string;
   label: string;
-  type?: "text" | "github-pr-context" | "github-issue-context" | "git-local-changes-context" | "run-output-context" | "github-workflow-run-context";
+  type?: "text" | "github-pr-context" | "github-issue-context" | "git-local-changes-context" | "git-commit-context" | "run-output-context" | "github-workflow-run-context";
   placeholder?: string;
   required?: boolean;
 }
@@ -10,9 +10,13 @@ export type WorkflowFollowUp =
   | "openReasoning"
   | "openPr"
   | "openIssue"
+  | "openWorkflowRun"
   | "postComment"
   | "submitPr"
-  | "commitChanges";
+  | "commitChanges"
+  | "openDemoStoryboard"
+  | "renderDemoVideo"
+  | "fixInChat";
 
 export interface WorkflowDefinition {
   id: string;
@@ -21,6 +25,7 @@ export interface WorkflowDefinition {
   type: "review-pr" | string;
   inputs: WorkflowInputDefinition[];
   promptTemplate?: string;
+  reviewFormat?: "prioritized";
   followUps?: WorkflowFollowUp[];
 }
 
@@ -31,6 +36,10 @@ export interface PullRequestSummary {
   author: string;
   baseRef: string;
   headRef: string;
+  baseSha?: string;
+  headSha?: string;
+  headOwner?: string;
+  headRepo?: string;
   body: string;
 }
 
